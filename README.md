@@ -4,7 +4,7 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, pick **yes** / **no** / **explain this to me**, or type your own note. Then send every answer back in a single paste.
+Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, and a prompt asks how you answer it: **yes**, **explain**, **no**, **change this**, **context**, or your own note, each with room for a few words more. Then send every answer back in a single paste.
 
 Say your agent replies:
 
@@ -47,30 +47,57 @@ rex config reload
 
 | Key | Action |
 | --- | --- |
-| `cmd+shift+m` | Toggle annotate mode |
+| `cmd+shift+m` | Turn the prompt on selection off or on |
 | `cmd+shift+a` | Annotate the copied text |
 | `cmd+shift+enter` | Paste all annotations into the focused pane |
-| `cmd+shift+c` | Copy all annotations to the clipboard |
+| (palette) | **Annotate: Copy Notes** copies all annotations to the clipboard (unbound: `cmd+shift+c` is Rex's copy mode) |
 | `cmd+shift+r` | Review the list, untick any to drop |
+| (palette) | **Annotate: Undo** brings back what the last paste, copy or drop took |
 
-**Annotate mode:** press `cmd+shift+m`. An **ANNOTATE MODE** pane opens beside the current one and lists your annotations as you add them. Select text in any pane, and the prompt opens as soon as you let go. While the prompt is open, the pane shows the full selection. Press **Enter** or **Ctrl-C** in the pane, or `cmd+shift+m` again, to copy every annotation to the clipboard and close it.
+**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. Its title shows the quote you're answering and counts your notes so far (`“Mock the auth server…” · 3 noted`). It offers five responses:
 
-**Without the mode:** copy some text with `cmd+c`, then press `cmd+shift+a`.
+| Row | Note | The field asks for |
+| --- | --- | --- |
+| `yes, do it` | yes | anything to add |
+| `explain / why?` | explain this to me | what's unclear |
+| `no, that's wrong` | no | what's actually true |
+| `change this` | change this: | what to change |
+| `context / FYI` | context: | what the agent should know |
 
-When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
+Each response opens a field for a few words more: `no` and `revert that` save `no — revert that`. Enter with nothing typed saves the bare response, and Escape goes back to the rows. To write your own note instead, type it into the prompt and choose `Use "…"`; it is saved exactly as typed. Escape in the prompt skips the selection: the text is still copied, and nothing is noted.
+
+If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter. The title is then marked ⚠ and a last row, `edit the quote`, lets you fix it.
+
+After you save, a second prompt offers the next step. Its title says what you saved (`Saved: no — revert that · 3 noted`). Its rows:
+
+| Row | Does |
+| --- | --- |
+| `review 3 notes` | lists them, to drop some; then back here |
+| `paste 3 notes into “<pane>”` | pastes them into the pane you selected from |
+| `undo` | takes this note back and asks about the same quote again |
+
+Escape closes it, to keep annotating. Review comes first because Enter picks the first row, and review only shows the list, where paste writes into the agent's pane.
+
+Selecting the same text in the same pane again replaces your earlier answer, so you can change your mind.
+
+This is on from the moment your config loads. `cmd+shift+m` turns it off, and again on. With it off, copy some text with `cmd+c`, then press `cmd+shift+a`.
+
+There is no side pane while you annotate. `cmd+shift+r` lists the notes so far, to review or drop some.
+
+When you're done, pick the paste row after a save, or press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
 
 Every action is also in the command palette, under **Annotate**.
 
-Annotate mode works in panes on remote Rex servers too. Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy.
+Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy (OSC 52). Claude Code copies a selection when you let go, unless auto-copy is off in its `/config`. Any OSC 52 copy opens the prompt too, such as an app's own copy button.
 
 ## Configure
 
-Every key and every canned response can be changed. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
+Every key and every canned response can be changed. A response is a string, or a table: `note` (what it saves), `label` (the row's words, default the note) and `placeholder` (the hint in the field for added words). Typing your own note always works. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
 
 ```lua
 require("annotate").setup{
-  keys = { mode = "alt+cmd+a", copy = false },
-  verdicts = { "looks good", "change this", "explain this to me", "out of scope", "add a test" },
+  keys = { mode = "alt+cmd+a", undo = "alt+cmd+z" },
+  verdicts = { { label = "looks good", note = "lgtm" }, "change this", "explain this to me", "out of scope" },
 }
 ```
 
@@ -82,15 +109,23 @@ require("annotate").setup{
     mode = "cmd+shift+m",
     add = "cmd+shift+a",
     paste = "cmd+shift+enter",
-    copy = "cmd+shift+c",
+    copy = false,
     review = "cmd+shift+r",
+    undo = false,
   },
-  verdicts = { "yes", "no", "explain this to me", "not sure" },
+  verdicts = {
+    { label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
+    { label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
+    { label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
+    { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
+    { label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
+  },
+  watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
 
-Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too.
+Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too: `notes` holds each note's `quote`, `note`, the `session_id` and `block_id` it came from, and the time (`at`); `last` holds what the last paste, copy or drop took, for undo.
 
 Scripts can add annotations without the prompt:
 
@@ -100,11 +135,21 @@ rex do annotate_add quote="tests passed" note="yes"
 
 ## How it works
 
-Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher on the machine running your config. The watcher connects to the server that holds the focused pane and listens for selections there. The side pane is display-only: a raw `cat` the watcher draws into, so it runs on any host. When the pane exits, the watcher copies the list and stops.
+Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`) it runs `annotate_add` with the text. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; `cmd+shift+m` twice restarts it, which picks up a changed watcher.
+
+## Test
+
+```sh
+XDG_STATE_HOME=$(mktemp -d) rex do test/annotate_test.lua
+```
+
+Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your Rex apps or clipboard.
 
 ## Limits
 
-- The prompt opens in the command palette, not next to the selection. Rex can't place prompts anywhere else.
+- The prompt opens in the command palette, not next to the selection, and as a list rather than a row of buttons. Rex can't place prompts anywhere else or draw buttons.
+- Every connected Rex app shows the prompt; answer it on any one.
+- Selections made while a prompt is open wait their turn, each with its own prompt.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - `cmd+shift+a` reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server.
 
