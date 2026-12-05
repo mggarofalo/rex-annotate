@@ -4,7 +4,7 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, and a prompt asks `y | n | ? | …`: **yes**, **no**, **explain this to me**, or your own note. Then send every answer back in a single paste.
+Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, and a prompt asks how you answer it: **yes**, **explain**, **no**, **change this**, **context**, or your own note, each with room for a few words more. Then send every answer back in a single paste.
 
 Say your agent replies:
 
@@ -50,25 +50,35 @@ rex config reload
 | `cmd+shift+m` | Turn the prompt on selection off or on |
 | `cmd+shift+a` | Annotate the copied text |
 | `cmd+shift+enter` | Paste all annotations into the focused pane |
-| `cmd+shift+c` | Copy all annotations to the clipboard |
+| (palette) | **Annotate: Copy Notes** copies all annotations to the clipboard (unbound: `cmd+shift+c` is Rex's copy mode) |
 | `cmd+shift+r` | Review the list, untick any to drop |
+| (palette) | **Annotate: Undo** brings back what the last paste, copy or drop took |
 
-**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. It offers four rows:
+**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. Its title counts your notes so far (`Annotate · 3 noted`). It offers these rows:
 
-| Row | Note |
-| --- | --- |
-| `y  yes` | yes |
-| `n  no` | no |
-| `?  explain this to me` | explain this to me |
-| `…  note` | asks for your own words |
+| Row | Note | Picking it |
+| --- | --- | --- |
+| `y  yes, do it` | yes | saves |
+| `?  explain / why?` | explain this to me | saves |
+| `n  no, that's wrong` | no | asks what's actually true |
+| `c  change this` | change this: | asks what to change |
+| `i  context / FYI` | context: | asks what the agent should know |
+| `…  note` | your own words | asks for them |
+| `“the quote”` | | edits the quote |
 
-Pick a row, type just its key (`y`, `n`, `?`) and press Enter, or type any note straight into the field. Escape skips the selection: the text is still copied, and nothing is noted. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and offers **✎ edit the quote** first.
+In a field, Enter with nothing typed saves the bare answer, and Escape goes back to the rows.
+
+Typing is faster. A row's key alone answers it, and the key, a space and more words adds them: `n revert that, not what I meant` saves `no — revert that, not what I meant`, and `c drop the events` saves `change this: drop the events`. Anything else you type is saved as your own note. Keys are case-sensitive, so a note that starts with `I think` stays as typed. Escape skips the selection: the text is still copied, and nothing is noted.
+
+The last row shows the quote you're answering; pick it to fix the quote. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and so is that row.
+
+Selecting the same text in the same pane again replaces your earlier answer, so you can change your mind.
 
 This is on from the moment your config loads. `cmd+shift+m` turns it off, and again on. With it off, copy some text with `cmd+c`, then press `cmd+shift+a`.
 
 There is no side pane while you annotate. `cmd+shift+r` lists the notes so far, to review or drop some.
 
-When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
+When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
 
 Every action is also in the command palette, under **Annotate**.
 
@@ -76,11 +86,11 @@ Selections inside programs that handle the mouse themselves, such as Claude Code
 
 ## Configure
 
-Every key and every canned response can be changed. A response is a string, or `{ key = "y", note = "yes" }` to give it a key. The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
+Every key and every canned response can be changed. A response is a string, or a table: `key` (what you type), `note` (what it saves), `label` (the row's words, default the note), `placeholder` (the hint for added words) and `ask = true` (picking the row asks for more words). The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
 
 ```lua
 require("annotate").setup{
-  keys = { mode = "alt+cmd+a", copy = false },
+  keys = { mode = "alt+cmd+a", undo = "alt+cmd+z" },
   verdicts = { { key = "g", note = "looks good" }, "change this", "explain this to me", "out of scope" },
 }
 ```
@@ -93,20 +103,23 @@ require("annotate").setup{
     mode = "cmd+shift+m",
     add = "cmd+shift+a",
     paste = "cmd+shift+enter",
-    copy = "cmd+shift+c",
+    copy = false,
     review = "cmd+shift+r",
+    undo = false,
   },
   verdicts = {
-    { key = "y", note = "yes" },
-    { key = "n", note = "no" },
-    { key = "?", note = "explain this to me" },
+    { key = "y", label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
+    { key = "?", label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
+    { key = "n", label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant", ask = true },
+    { key = "c", label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", ask = true },
+    { key = "i", label = "context / FYI", note = "context:", placeholder = "what the agent should know", ask = true },
   },
   watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
 
-Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too.
+Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too: `notes` holds each note's `quote`, `note`, the `session_id` and `block_id` it came from, and the time (`at`); `last` holds what the last paste, copy or drop took, for undo.
 
 Scripts can add annotations without the prompt:
 
@@ -117,6 +130,14 @@ rex do annotate_add quote="tests passed" note="yes"
 ## How it works
 
 Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`) it runs `annotate_add` with the text. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; `cmd+shift+m` twice restarts it, which picks up a changed watcher.
+
+## Test
+
+```sh
+XDG_STATE_HOME=$(mktemp -d) rex do test/annotate_test.lua
+```
+
+Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your Rex apps or clipboard.
 
 ## Limits
 
