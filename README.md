@@ -4,7 +4,7 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, pick **yes** / **no** / **explain this to me**, or type your own note. Then send every answer back in a single paste.
+Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, and a prompt asks `y | n | ? | …`: **yes**, **no**, **explain this to me**, or your own note. Then send every answer back in a single paste.
 
 Say your agent replies:
 
@@ -47,30 +47,41 @@ rex config reload
 
 | Key | Action |
 | --- | --- |
-| `cmd+shift+m` | Toggle annotate mode |
+| `cmd+shift+m` | Turn the prompt on selection off or on |
 | `cmd+shift+a` | Annotate the copied text |
 | `cmd+shift+enter` | Paste all annotations into the focused pane |
 | `cmd+shift+c` | Copy all annotations to the clipboard |
 | `cmd+shift+r` | Review the list, untick any to drop |
 
-**Annotate mode:** press `cmd+shift+m`. An **ANNOTATE MODE** pane opens beside the current one and lists your annotations as you add them. Select text in any pane, and the prompt opens as soon as you let go. While the prompt is open, the pane shows the full selection. Press **Enter** or **Ctrl-C** in the pane, or `cmd+shift+m` again, to copy every annotation to the clipboard and close it.
+**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. It offers four rows:
 
-**Without the mode:** copy some text with `cmd+c`, then press `cmd+shift+a`.
+| Row | Note |
+| --- | --- |
+| `y  yes` | yes |
+| `n  no` | no |
+| `?  explain this to me` | explain this to me |
+| `…  note` | asks for your own words |
+
+Pick a row, type just its key (`y`, `n`, `?`) and press Enter, or type any note straight into the field. Escape skips the selection: the text is still copied, and nothing is noted. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and offers **✎ edit the quote** first.
+
+This is on from the moment your config loads. `cmd+shift+m` turns it off, and again on. With it off, copy some text with `cmd+c`, then press `cmd+shift+a`.
+
+There is no side pane while you annotate. `cmd+shift+r` lists the notes so far, to review or drop some.
 
 When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
 
 Every action is also in the command palette, under **Annotate**.
 
-Annotate mode works in panes on remote Rex servers too. Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy.
+Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy (OSC 52). Claude Code copies a selection when you let go, unless auto-copy is off in its `/config`. Any OSC 52 copy opens the prompt too, such as an app's own copy button.
 
 ## Configure
 
-Every key and every canned response can be changed. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
+Every key and every canned response can be changed. A response is a string, or `{ key = "y", note = "yes" }` to give it a key. The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
 
 ```lua
 require("annotate").setup{
   keys = { mode = "alt+cmd+a", copy = false },
-  verdicts = { "looks good", "change this", "explain this to me", "out of scope", "add a test" },
+  verdicts = { { key = "g", note = "looks good" }, "change this", "explain this to me", "out of scope" },
 }
 ```
 
@@ -85,7 +96,12 @@ require("annotate").setup{
     copy = "cmd+shift+c",
     review = "cmd+shift+r",
   },
-  verdicts = { "yes", "no", "explain this to me", "not sure" },
+  verdicts = {
+    { key = "y", note = "yes" },
+    { key = "n", note = "no" },
+    { key = "?", note = "explain this to me" },
+  },
+  watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
@@ -100,11 +116,13 @@ rex do annotate_add quote="tests passed" note="yes"
 
 ## How it works
 
-Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher on the machine running your config. The watcher connects to the server that holds the focused pane and listens for selections there. The side pane is display-only: a raw `cat` the watcher draws into, so it runs on any host. When the pane exits, the watcher copies the list and stops.
+Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`) it runs `annotate_add` with the text. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; `cmd+shift+m` twice restarts it, which picks up a changed watcher.
 
 ## Limits
 
-- The prompt opens in the command palette, not next to the selection. Rex can't place prompts anywhere else.
+- The prompt opens in the command palette, not next to the selection, and as a list rather than a row of buttons. Rex can't place prompts anywhere else or draw buttons.
+- Every connected Rex app shows the prompt; answer it on any one.
+- Selections made while a prompt is open wait their turn, each with its own prompt.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - `cmd+shift+a` reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server.
 
