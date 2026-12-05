@@ -81,61 +81,58 @@ add("c4", "b1", "v4", "")
 eq("c bare", last_note().note, "change this:")
 add("c5", "b1", "v5", "the deploy is Friday")
 eq("i + text", last_note().note, "context: the deploy is Friday")
-add("c6", "b1", "note", "free words")
-eq("… note", last_note().note, "free words")
 
 -- escape in a field goes back to the picker
 reset()
 add("e1", "b1", "v3", NIL, "v1", "")
 eq("escape n field -> picker -> y", last_note().note, "yes"); eq("escape: picker shown again", asked[3].items ~= nil, true)
-add("e2", "b1", "note", NIL, "note", "", { text = "ok" })
-eq("escape/empty note field -> picker", last_note().note, "ok")
-add("e3", "b1", "edit", NIL, "v2", "")
-eq("escape edit keeps quote", last_note().quote, "e3")
+add("e2", "b1", "v4", NIL, { text = "ok" })
+eq("escape field -> picker -> typed note", last_note().note, "ok")
+add("⎿ e3", "b1", "edit", NIL, "v2", "")
+eq("escape edit keeps quote", last_note().quote, "⎿ e3")
 eq("picker escape cancels", (function() add("e4", "b1", NIL); return #state().notes end)(), 3)
 
--- picker shape: rows, count, quote, then list rows
+-- picker shape: the five types and nothing else; the quote in the title
 reset()
 add("x", "b1", "v1", "")
-eq("first prompt: no count", asked[1].title, "Annotate")
-eq("first prompt: quote row last", asked[1].items[#asked[1].items].id, "edit")
+eq("first prompt: quote, no count", asked[1].title, "“x”")
+eq("placeholder", asked[1].placeholder, "pick a response, or type a note")
 add("two", "b1", "v1", "")
 local long = string.rep("word ", 60)
 add(long, "b1", NIL)
 local p = asked[1]
-eq("title count", p.title, "Annotate · 2 noted")
-eq("first row", p.items[1].title, "y  yes, do it")
-eq("row order", p.items[2].title .. "|" .. p.items[3].title .. "|" .. p.items[4].title .. "|" .. p.items[5].title,
-  "?  explain / why?|n  no, that's wrong|c  change this|i  context / FYI")
+eq("title: clipped quote and count", p.title:find("…” · 2 noted", 1, true) ~= nil, true)
+eq("five rows only", #p.items, 5)
+local titles_seen = {}
+for i, it in ipairs(p.items) do titles_seen[i] = it.title end
+eq("row titles", table.concat(titles_seen, "|"),
+  "yes, do it|explain / why?|no, that's wrong|change this|context / FYI")
 eq("subtitle is the hint", p.items[3].subtitle, "what's actually true / what you meant")
-eq("note row", p.items[6].title, "…  note")
-eq("quote row", p.items[7].id, "edit")
-eq("quote row clipped", #p.items[7].title < 200 and p.items[7].title:sub(-6) == "…”", true)
-eq("paste row", p.items[8].id .. "|" .. p.items[8].title, "paste|paste 2 notes into “agent pane”")
-eq("review row", p.items[9].id .. "|" .. p.items[9].title, "review|review 2 notes")
-eq("nothing after review", p.items[10], nil)
 add("⎿ gutter quote", "b1", "edit", "fixed quote", "v1", "")
-eq("flagged title", asked[1].title, "Annotate ⚠ · 2 noted")
-eq("flagged subtitle", asked[1].items[7].subtitle:sub(1, 3), "⚠")
+eq("flagged title", asked[1].title, "⚠ “⎿ gutter quote” · 2 noted")
+eq("flagged: edit row last", asked[1].items[6].id .. "|" .. asked[1].items[6].title, "edit|edit the quote")
+eq("flagged: nothing after edit", asked[1].items[7], nil)
 eq("edited quote saved", last_note().quote, "fixed quote")
-answers, asked = { NIL }, {}
-rex.invoke("annotate_add", { quote = "no block" })
-eq("no source block: no paste row", asked[1].items[8].id, "review")
-eq("untitled pane", (function()
-  reset(); add("a", "b9", "v1", ""); add("b", "b9", NIL); return asked[1].items[8].title end)(), "paste 1 note into this pane")
+eq("edited quote: no edit row", asked[3].items[6], nil)
 
 -- the hub after a save
 reset()
 add("h1", "b1", "v3", "revert that")
 local h = asked[3]
-eq("hub title", h.title, "Saved · 1 noted")
-eq("hub shows the note", h.items[1].id .. "|" .. h.items[1].title, "done|saved: no — revert that")
-eq("hub shows the quote", h.items[1].subtitle:find("on “h1”", 1, true), 1)
-eq("hub rows", h.items[2].id .. "|" .. h.items[3].id .. "|" .. h.items[4].id, "paste|review|undo")
-eq("hub undo label", h.items[4].title, "undo: take this note back")
+eq("hub title", h.title, "Saved: no — revert that · 1 noted")
+eq("hub rows: review first, Enter is safe", h.items[1].id .. "|" .. h.items[2].id .. "|" .. h.items[3].id, "review|paste|undo")
+eq("hub row titles", h.items[1].title .. "|" .. h.items[2].title .. "|" .. h.items[3].title,
+  "review 1 note|paste 1 note into “agent pane”|undo")
+eq("hub: three rows", h.items[4], nil)
+eq("hub undo says what", h.items[3].subtitle:sub(1, 19), "take this note back")
 add("h1", "b1", "v1", "")
-eq("hub after replace", asked[3].title, "Replaced · 1 noted")
-eq("hub undo after replace", asked[3].items[4].title, "undo: put back the earlier note")
+eq("hub after replace", asked[3].title, "Replaced: yes · 1 noted")
+eq("hub undo after replace", asked[3].items[3].subtitle:sub(1, 25), "put back the earlier note")
+reset(); add("h2", "b9", "v1", "")
+eq("hub: untitled pane", asked[3].items[2].title, "paste 1 note into this pane")
+answers, asked = { "v1", "" , NIL }, {}
+rex.invoke("annotate_add", { quote = "no block" })
+eq("hub: no source block, no paste row", asked[3].items[2].id, "undo")
 -- paste from the hub goes to the source block, blank line first, undoable
 reset()
 add("p1", "b1", "v1", "")
@@ -148,21 +145,16 @@ eq("hub paste empties", #state().notes, 0)
 eq("hub paste closes", #asked, 3)
 rex.invoke("annotate_undo", {})
 eq("hub paste undoable", #state().notes, 2)
--- paste from the picker, before answering
-pasted = {}
-add("p3", "b3", "paste")
-eq("picker paste targets the source block", pasted[1] and pasted[1].p.block_id, "b3")
-eq("picker paste: unanswered quote not saved", #state().last, 2)
 -- review from the hub comes back to the hub
 reset()
 add("r1", "b1", "v1", ""); add("r2", "b1", "v1", "", "review", { "1" })
 eq("hub review dropped", #state().notes, 1)
-eq("hub again after review", asked[5].title, "Saved · 1 noted")
-eq("hub: no undo once dropped", asked[5].items[#asked[5].items].id, "review")
--- review from the picker comes back to the picker
+eq("hub again after review", asked[5].title, "Saved: yes · 1 noted")
+eq("hub: no undo once dropped", asked[5].items[#asked[5].items].id, "paste")
+-- dropping everything, this note too, leaves no next step: the hub closes
 reset()
-add("r3", "b1", "v1", ""); add("r4", "b1", "review", { "1" }, "v2", "")
-eq("picker review -> picker -> save", #state().notes, 2)
+add("r3", "b1", "v1", "", "review", {})
+eq("hub closes when nothing is left", #asked, 4)
 -- undo from the hub takes the save back and asks again
 reset()
 add("u1", "b1", "v1", "", "undo", "v3", "meant no")

@@ -54,32 +54,29 @@ rex config reload
 | `cmd+shift+r` | Review the list, untick any to drop |
 | (palette) | **Annotate: Undo** brings back what the last paste, copy or drop took |
 
-**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. Its title counts your notes so far (`Annotate · 3 noted`). It offers these rows:
+**Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. Its title shows the quote you're answering and counts your notes so far (`“Mock the auth server…” · 3 noted`). It offers five responses:
 
 | Row | Note | The field asks for |
 | --- | --- | --- |
-| `y  yes, do it` | yes | anything to add |
-| `?  explain / why?` | explain this to me | what's unclear |
-| `n  no, that's wrong` | no | what's actually true |
-| `c  change this` | change this: | what to change |
-| `i  context / FYI` | context: | what the agent should know |
-| `…  note` | your own words | your words |
-| `“the quote”` | | the quote, to fix it |
+| `yes, do it` | yes | anything to add |
+| `explain / why?` | explain this to me | what's unclear |
+| `no, that's wrong` | no | what's actually true |
+| `change this` | change this: | what to change |
+| `context / FYI` | context: | what the agent should know |
 
-Every type opens a field for a few words more: `no` and `revert that` save `no — revert that`. Enter with nothing typed saves the bare answer, and Escape goes back to the rows. Anything you type into the prompt itself and choose with `Use "…"` is saved as your own note, exactly as typed. Escape in the prompt skips the selection: the text is still copied, and nothing is noted.
+Each response opens a field for a few words more: `no` and `revert that` save `no — revert that`. Enter with nothing typed saves the bare response, and Escape goes back to the rows. To write your own note instead, type it into the prompt and choose `Use "…"`; it is saved exactly as typed. Escape in the prompt skips the selection: the text is still copied, and nothing is noted.
 
-After you save, the prompt stays open with your next step. Its title says `Saved · 3 noted`, and its first row shows what you saved. The rows below it:
+If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter. The title is then marked ⚠ and a last row, `edit the quote`, lets you fix it.
+
+After you save, a second prompt offers the next step. Its title says what you saved (`Saved: no — revert that · 3 noted`). Its rows:
 
 | Row | Does |
 | --- | --- |
-| `saved: no — revert that` | closes the prompt, to keep annotating (so does Escape) |
-| `paste 3 notes into “<pane>”` | pastes them into the pane you selected from |
 | `review 3 notes` | lists them, to drop some; then back here |
-| `undo: take this note back` | removes it and asks about the same quote again |
+| `paste 3 notes into “<pane>”` | pastes them into the pane you selected from |
+| `undo` | takes this note back and asks about the same quote again |
 
-Once you have notes, the paste and review rows also sit at the bottom of the first prompt, so you can paste before answering the selection.
-
-The quote row shows the quote you're answering; pick it to fix the quote. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and so is that row.
+Escape closes it, to keep annotating. Review comes first because Enter picks the first row, and review only shows the list, where paste writes into the agent's pane.
 
 Selecting the same text in the same pane again replaces your earlier answer, so you can change your mind.
 
@@ -87,7 +84,7 @@ This is on from the moment your config loads. `cmd+shift+m` turns it off, and ag
 
 There is no side pane while you annotate. `cmd+shift+r` lists the notes so far, to review or drop some.
 
-When you're done, pick the paste row, or press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
+When you're done, pick the paste row after a save, or press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
 
 Every action is also in the command palette, under **Annotate**.
 
@@ -95,12 +92,12 @@ Selections inside programs that handle the mouse themselves, such as Claude Code
 
 ## Configure
 
-Every key and every canned response can be changed. A response is a string, or a table: `key` (shown before the row, so typing it finds the row), `note` (what it saves), `label` (the row's words, default the note) and `placeholder` (the hint in the field for added words). The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
+Every key and every canned response can be changed. A response is a string, or a table: `note` (what it saves), `label` (the row's words, default the note) and `placeholder` (the hint in the field for added words). Typing your own note always works. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
 
 ```lua
 require("annotate").setup{
   keys = { mode = "alt+cmd+a", undo = "alt+cmd+z" },
-  verdicts = { { key = "g", note = "looks good" }, "change this", "explain this to me", "out of scope" },
+  verdicts = { { label = "looks good", note = "lgtm" }, "change this", "explain this to me", "out of scope" },
 }
 ```
 
@@ -117,11 +114,11 @@ require("annotate").setup{
     undo = false,
   },
   verdicts = {
-    { key = "y", label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
-    { key = "?", label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
-    { key = "n", label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
-    { key = "c", label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
-    { key = "i", label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
+    { label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
+    { label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
+    { label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
+    { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
+    { label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
   },
   watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
   rex = nil, -- path to the rex binary, if it isn't found on its own

@@ -3,16 +3,16 @@
 --   require("annotate").setup()            -- defaults below
 --   require("annotate").setup{
 --     keys = { add = "alt+a", undo = "alt+z" }, -- false leaves a key unbound
---     verdicts = { { key = "y", note = "yes" }, "looks good" },
+--     verdicts = { { label = "yes, do it", note = "yes" }, "looks good" },
 --     watch = false,                           -- no modal on selection
 --   }
 --
--- Select text in any pane and a prompt asks for a note: y yes, ? explain,
--- n no, c change, i context, … your own words. Each type opens a field for
--- more words (Enter alone saves the bare type); text typed into the prompt
--- is a note as typed. After a save the prompt offers the next step: paste
--- the notes into the pane the selection came from, review them, undo the
--- save, or keep annotating. The paste key sends every pending annotation
+-- Select text in any pane and a prompt asks for a response: yes, explain,
+-- no, change this, context. Each opens a field for more words (Enter alone
+-- saves the bare response); text typed into the prompt is a note as typed.
+-- After a save a prompt offers the next step: review the notes, paste them
+-- into the pane the selection came from, or undo the save; Escape keeps
+-- annotating. The paste key sends every pending annotation
 -- into the focused pane as one paste; the copy key puts them on the
 -- clipboard. Either one clears the list, and annotate_undo brings it back.
 -- With watch off, copy the text and press the add key.
@@ -28,15 +28,14 @@ M.defaults = {
     review = "cmd+shift+r",     -- review / drop annotations
     undo = false,               -- bring back what the last paste, copy or drop took
   },
-  -- key: what the row starts with, so typing it finds the row. label: the
-  -- row's words (default: note). placeholder: the hint in the field that
-  -- picking the row opens for more words.
+  -- label: the row's words (default: note). placeholder: the hint in the
+  -- field that picking the row opens for more words.
   verdicts = {
-    { key = "y", label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
-    { key = "?", label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
-    { key = "n", label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
-    { key = "c", label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
-    { key = "i", label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
+    { label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
+    { label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
+    { label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
+    { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
+    { label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
   },
   watch = true, -- ask on every selection, from the moment the config loads
 }
@@ -182,7 +181,6 @@ local function clip(s, max)
   while n > 1 and (s:byte(n + 1) or 0) >= 0x80 and s:byte(n + 1) < 0xC0 do n = n - 1 end
   return s:sub(1, n) .. "…"
 end
-local QUOTE_MAX = 160 -- the quote row; the palette clips a long one again
 local TERMINAL = "com.superlogical.terminal"
 
 -- A drag that crosses a pane border or a tool row's gutter (Claude Code's ⎿)
@@ -219,14 +217,13 @@ function M.upsert(notes, it)
   notes[#notes + 1] = it
 end
 
--- verdicts may be plain strings (no key) or { key, note, label, placeholder }
+-- verdicts may be plain strings or { note, label, placeholder }. An older
+-- config's `key` is ignored.
 local function verdict_rows(verdicts)
   local rows = {}
   for i, v in ipairs(verdicts) do
     if type(v) == "string" then v = { note = v } end
-    local label = v.label or v.note
-    rows[i] = { id = "v" .. i, note = v.note, label = label, placeholder = v.placeholder,
-      title = v.key and (v.key .. "  " .. label) or label, subtitle = v.placeholder }
+    rows[i] = { id = "v" .. i, note = v.note, label = v.label or v.note, placeholder = v.placeholder }
   end
   return rows
 end
@@ -251,7 +248,7 @@ function M.setup(opts)
     if opts.keys and opts.keys[name] ~= nil then keys[name] = opts.keys[name] end
   end
   local rows = verdict_rows(opts.verdicts or M.defaults.verdicts)
-  local NOTE, EDIT, PASTE, REVIEW, UNDO, DONE = "note", "edit", "paste", "review", "undo", "done"
+  local EDIT, PASTE, REVIEW, UNDO = "edit", "paste", "review", "undo"
   local by_id = {}
   for _, r in ipairs(rows) do by_id[r.id] = r end
 
@@ -336,41 +333,25 @@ function M.setup(opts)
     return it, old, #s.notes
   end
 
-  -- Rows that act on the whole list: paste it into the pane the selection
-  -- came from, or review it.
-  local function list_rows(n, target)
-    local out = {}
-    if n == 0 then return out end
-    if target.block_id then
-      local name = pane_name(target)
-      out[#out + 1] = { id = PASTE, icon = "terminal",
-        title = "paste " .. count_notes(n) .. " into " .. (name and ("“" .. name .. "”") or "this pane"),
-        subtitle = "the pane you selected from · after a blank line, not sent" }
-    end
-    out[#out + 1] = { id = REVIEW, icon = "document", title = "review " .. count_notes(n),
-      subtitle = "untick to drop · Annotate: Undo brings them back" }
-    return out
-  end
-
-  -- Ask for a note on one quote. The rows are the types, … note, the quote
-  -- itself (edits it), then paste and review when there are notes. Every
-  -- type opens a field for more words; Escape there comes back here. Typed
-  -- text is a note of its own, as typed. Returns the quote (maybe edited)
-  -- and the note; nil when cancelled or after a paste.
-  local function ask(quote, target)
+  -- Ask for a note on one quote. The rows are the response types, and an
+  -- `edit the quote` row when the selection looks garbled. Every type opens
+  -- a field for more words; Escape there comes back here. Typed text is a
+  -- note of its own, as typed. Returns the quote (maybe edited) and the
+  -- note; nil when cancelled.
+  local function ask(quote)
     while true do
       local n = #load().notes
       local flagged = M.garbled(quote)
       local items = {}
-      for _, r in ipairs(rows) do items[#items + 1] = { id = r.id, title = r.title, subtitle = r.subtitle } end
-      items[#items + 1] = { id = NOTE, title = "…  note", subtitle = "your own words, or type them here", icon = "plus" }
-      items[#items + 1] = { id = EDIT, title = "“" .. clip(quote, QUOTE_MAX) .. "”", icon = "document",
-        subtitle = flagged and "⚠ may cross a pane border · pick to edit the quote" or "pick to edit the quote" }
-      for _, r in ipairs(list_rows(n, target)) do items[#items + 1] = r end
+      for _, r in ipairs(rows) do items[#items + 1] = { id = r.id, title = r.label, subtitle = r.placeholder } end
+      if flagged then
+        items[#items + 1] = { id = EDIT, title = "edit the quote", icon = "document",
+          subtitle = "⚠ it may cross a pane border or a tool row's gutter" }
+      end
       local picked = rex.ui.pick{
         -- the title sits in the field, so keep it short
-        title = "Annotate" .. (flagged and " ⚠" or "") .. (n > 0 and (" · " .. n .. " noted") or ""),
-        placeholder = "“" .. clip(quote, 40) .. "” — pick a type, or type a note",
+        title = (flagged and "⚠ " or "") .. "“" .. clip(quote, 40) .. "”" .. (n > 0 and (" · " .. n .. " noted") or ""),
+        placeholder = "pick a response, or type a note",
         items = items,
         allow_other = true,
       }
@@ -382,15 +363,6 @@ function M.setup(opts)
       elseif id == EDIT then
         local q = rex.ui.input{ title = "Edit the quote", value = quote, confirm = "Use" }
         if q and trim(q) ~= "" then quote = trim(q) end
-      elseif id == NOTE then
-        local note = rex.ui.input{ title = "note — “" .. clip(quote, 40) .. "”",
-          placeholder = "your own words", confirm = "Save" }
-        if note and trim(note) ~= "" then return quote, trim(note) end
-      elseif id == PASTE then
-        paste_into(target)
-        return nil
-      elseif id == REVIEW then
-        review()
       elseif by_id[id] then
         local r = by_id[id]
         local more = rex.ui.input{ title = r.label .. " — “" .. clip(quote, 40) .. "”",
@@ -400,29 +372,39 @@ function M.setup(opts)
     end
   end
 
-  -- After a save: what was saved, and what to do next. Returns "again" when
-  -- the save was undone, to answer the same quote again.
+  -- After a save: what was saved, and the next step. Review comes first
+  -- because the palette highlights the first row and Enter picks it: review
+  -- only shows the list, where a paste writes into the agent's pane. Escape
+  -- closes it to keep annotating. Returns "again" when the save was undone,
+  -- to answer the same quote again.
   local function hub(it, old, target)
-    local saved = { id = DONE, icon = "tag", title = "saved: " .. clip(it.note, 80),
-      subtitle = "on “" .. clip(it.quote, 60) .. "” · pick or Escape to keep annotating" }
     while true do
       local s = load()
-      local present = false
-      for _, n in ipairs(s.notes) do present = present or same(n, it) end
-      local items = { saved }
-      for _, r in ipairs(list_rows(#s.notes, target)) do items[#items + 1] = r end
-      if present then
-        items[#items + 1] = { id = UNDO, icon = "clock",
-          title = old and "undo: put back the earlier note" or "undo: take this note back",
-          subtitle = "and answer this quote again" }
+      local n, present = #s.notes, false
+      for _, x in ipairs(s.notes) do present = present or same(x, it) end
+      local items = {}
+      if n > 0 then
+        items[#items + 1] = { id = REVIEW, icon = "document", title = "review " .. count_notes(n),
+          subtitle = "untick to drop · then back here" }
+        if target.block_id then
+          local name = pane_name(target)
+          items[#items + 1] = { id = PASTE, icon = "terminal",
+            title = "paste " .. count_notes(n) .. " into " .. (name and ("“" .. name .. "”") or "this pane"),
+            subtitle = "the pane you selected from · after a blank line, not sent" }
+        end
       end
+      if present then
+        items[#items + 1] = { id = UNDO, icon = "clock", title = "undo",
+          subtitle = (old and "put back the earlier note" or "take this note back") .. " and answer this quote again" }
+      end
+      if #items == 0 then return end
       local picked = rex.ui.pick{
-        title = (old and "Replaced" or "Saved") .. " · " .. #s.notes .. " noted",
+        title = (old and "Replaced: " or "Saved: ") .. clip(it.note, 60) .. " · " .. n .. " noted",
         items = items,
       }
       if picked == PASTE then paste_into(target); return end
       if picked == UNDO then unsave(it, old); return "again" end
-      if picked ~= REVIEW then return end -- DONE, Escape, or no app
+      if picked ~= REVIEW then return end -- Escape, or no app
       review()
     end
   end
@@ -452,7 +434,7 @@ function M.setup(opts)
         return { count = count, replaced = old ~= nil }
       end
       while true do
-        local q, note = ask(quote, src)
+        local q, note = ask(quote)
         if note == nil then return end
         quote = q
         local it, old, count = add(quote, note, src)
