@@ -23,6 +23,11 @@ rex.ui.pick = function(t) asked[#asked + 1] = t; return answer() end
 rex.ui.input = function(t) asked[#asked + 1] = t; return answer() end
 rex.bind = function() end
 rex.call = function(method, p) pasted[#pasted + 1] = { method = method, p = p }; return {} end
+-- pane titles: b1 has one, others are untitled
+local titles = { b1 = "agent pane" }
+rex.block.call = function(_, method, p)
+  if method == "title" then return { title = titles[p.block_id] or "" } end
+end
 
 local M = dofile("annotate.lua")
 M.setup{ watch = false }
@@ -48,60 +53,53 @@ eq("join dash", M.join("no", " revert that "), "no — revert that")
 eq("join colon", M.join("change this:", "drop it"), "change this: drop it")
 eq("join empty", M.join("yes", ""), "yes")
 
--- typed grammar
+-- typed text is a note as typed, never read as a type
 reset()
 add("q1", "b1", { text = "n revert that, not what I meant" })
-eq("typed n", last_note().note, "no — revert that, not what I meant")
-add("q2", "b1", { text = "c drop the events" })
-eq("typed c", last_note().note, "change this: drop the events")
-add("q3", "b1", { text = "? why skip specs" })
-eq("typed ?", last_note().note, "explain this to me — why skip specs")
-add("q4", "b1", { text = "y" })
-eq("typed bare y", last_note().note, "yes")
-add("q5", "b1", { text = "i jamb repair was front-left" })
-eq("typed i", last_note().note, "context: jamb repair was front-left")
-add("q6", "b1", { text = "I think we should wait" })
-eq("capital I stays free", last_note().note, "I think we should wait")
-add("q7", "b1", { text = "yesterday's run" })
-eq("key prefix without space stays free", last_note().note, "yesterday's run")
-add("q8", "b1", { text = "… my own words" })
-eq("typed … text", last_note().note, "my own words")
-add("q9", "b1", { text = "…" }, "from the field")
-eq("typed … alone opens the field", last_note().note, "from the field")
-add("q10", "b1", { text = "" }, { text = "?" })
+eq("typed n… is free", last_note().note, "n revert that, not what I meant")
+add("q2", "b1", { text = "i think we should wait" })
+eq("typed i… is free", last_note().note, "i think we should wait")
+add("q3", "b1", { text = "  y  " })
+eq("typed y alone is free", last_note().note, "y")
+add("q4", "b1", { text = "" }, { text = "  " }, "v2", "")
 eq("empty typed text asks again", last_note().note, "explain this to me")
-eq("asked twice", #asked, 2)
+eq("asked: picker, picker, picker, field, hub", #asked, 5)
 
--- clicks
+-- every type opens a field; Enter alone saves the bare type
 reset()
-add("c1", "b1", "v1")
-eq("click y saves", last_note().note, "yes"); eq("click y no field", #asked, 1)
-add("c2", "b1", "v2")
-eq("click ? saves", last_note().note, "explain this to me"); eq("click ? no field", #asked, 1)
+add("c1", "b1", "v1", "")
+eq("y bare", last_note().note, "yes")
+eq("y field opened", asked[2].confirm, "Save")
+eq("y field title", asked[2].title, "yes, do it — “c1”")
+eq("y field placeholder", asked[2].placeholder, "and… (optional)")
+add("c2", "b1", "v2", "why skip specs")
+eq("? + text", last_note().note, "explain this to me — why skip specs")
 add("c3", "b1", "v3", "revert that")
-eq("click n + text", last_note().note, "no — revert that")
-eq("n field placeholder", asked[2].placeholder, "what's actually true / what you meant")
+eq("n + text", last_note().note, "no — revert that")
+eq("n placeholder", asked[2].placeholder, "what's actually true / what you meant")
 add("c4", "b1", "v4", "")
-eq("click c, empty Enter: bare", last_note().note, "change this:")
+eq("c bare", last_note().note, "change this:")
 add("c5", "b1", "v5", "the deploy is Friday")
-eq("click i + text", last_note().note, "context: the deploy is Friday")
+eq("i + text", last_note().note, "context: the deploy is Friday")
 add("c6", "b1", "note", "free words")
-eq("click … note", last_note().note, "free words")
+eq("… note", last_note().note, "free words")
 
 -- escape in a field goes back to the picker
 reset()
-add("e1", "b1", "v3", NIL, "v1")
+add("e1", "b1", "v3", NIL, "v1", "")
 eq("escape n field -> picker -> y", last_note().note, "yes"); eq("escape: picker shown again", asked[3].items ~= nil, true)
-add("e2", "b1", "note", NIL, "note", "", { text = "y ok" })
-eq("escape/empty note field -> picker", last_note().note, "yes — ok")
-add("e3", "b1", "edit", NIL, "v2")
+add("e2", "b1", "note", NIL, "note", "", { text = "ok" })
+eq("escape/empty note field -> picker", last_note().note, "ok")
+add("e3", "b1", "edit", NIL, "v2", "")
 eq("escape edit keeps quote", last_note().quote, "e3")
 eq("picker escape cancels", (function() add("e4", "b1", NIL); return #state().notes end)(), 3)
 
--- picker shape: rows, count, quote last, flagged
+-- picker shape: rows, count, quote, then list rows
 reset()
-add("one", "b1", "v1")
-add("two", "b1", "v1")
+add("x", "b1", "v1", "")
+eq("first prompt: no count", asked[1].title, "Annotate")
+eq("first prompt: quote row last", asked[1].items[#asked[1].items].id, "edit")
+add("two", "b1", "v1", "")
 local long = string.rep("word ", 60)
 add(long, "b1", NIL)
 local p = asked[1]
@@ -109,45 +107,103 @@ eq("title count", p.title, "Annotate · 2 noted")
 eq("first row", p.items[1].title, "y  yes, do it")
 eq("row order", p.items[2].title .. "|" .. p.items[3].title .. "|" .. p.items[4].title .. "|" .. p.items[5].title,
   "?  explain / why?|n  no, that's wrong|c  change this|i  context / FYI")
-eq("subtitle teaches", p.items[3].subtitle, "or type: n what's actually true / what you meant")
+eq("subtitle is the hint", p.items[3].subtitle, "what's actually true / what you meant")
 eq("note row", p.items[6].title, "…  note")
-eq("quote row last", p.items[7].id, "edit")
+eq("quote row", p.items[7].id, "edit")
 eq("quote row clipped", #p.items[7].title < 200 and p.items[7].title:sub(-6) == "…”", true)
-add("⎿ gutter quote", "b1", "edit", "fixed quote", "v1")
+eq("paste row", p.items[8].id .. "|" .. p.items[8].title, "paste|paste 2 notes into “agent pane”")
+eq("review row", p.items[9].id .. "|" .. p.items[9].title, "review|review 2 notes")
+eq("nothing after review", p.items[10], nil)
+add("⎿ gutter quote", "b1", "edit", "fixed quote", "v1", "")
 eq("flagged title", asked[1].title, "Annotate ⚠ · 2 noted")
-eq("flagged: edit row last", asked[1].items[#asked[1].items].id, "edit")
 eq("flagged subtitle", asked[1].items[7].subtitle:sub(1, 3), "⚠")
 eq("edited quote saved", last_note().quote, "fixed quote")
-eq("first prompt: no count", (function() reset(); add("x", "b1", "v1"); return asked[1].title end)(), "Annotate")
+answers, asked = { NIL }, {}
+rex.invoke("annotate_add", { quote = "no block" })
+eq("no source block: no paste row", asked[1].items[8].id, "review")
+eq("untitled pane", (function()
+  reset(); add("a", "b9", "v1", ""); add("b", "b9", NIL); return asked[1].items[8].title end)(), "paste 1 note into this pane")
+
+-- the hub after a save
+reset()
+add("h1", "b1", "v3", "revert that")
+local h = asked[3]
+eq("hub title", h.title, "Saved · 1 noted")
+eq("hub shows the note", h.items[1].id .. "|" .. h.items[1].title, "done|saved: no — revert that")
+eq("hub shows the quote", h.items[1].subtitle:find("on “h1”", 1, true), 1)
+eq("hub rows", h.items[2].id .. "|" .. h.items[3].id .. "|" .. h.items[4].id, "paste|review|undo")
+eq("hub undo label", h.items[4].title, "undo: take this note back")
+add("h1", "b1", "v1", "")
+eq("hub after replace", asked[3].title, "Replaced · 1 noted")
+eq("hub undo after replace", asked[3].items[4].title, "undo: put back the earlier note")
+-- paste from the hub goes to the source block, blank line first, undoable
+reset()
+add("p1", "b1", "v1", "")
+pasted = {}
+add("p2", "b2", "v2", "", "paste")
+eq("hub paste sent", #pasted, 1)
+eq("hub paste targets the source block", pasted[1].p.block_id .. "|" .. pasted[1].p.session_id, "b2|s1")
+eq("hub paste: blank line", pasted[1].p.event.payload.text:sub(1, 34), "\n\nAnnotations on the output above:")
+eq("hub paste empties", #state().notes, 0)
+eq("hub paste closes", #asked, 3)
+rex.invoke("annotate_undo", {})
+eq("hub paste undoable", #state().notes, 2)
+-- paste from the picker, before answering
+pasted = {}
+add("p3", "b3", "paste")
+eq("picker paste targets the source block", pasted[1] and pasted[1].p.block_id, "b3")
+eq("picker paste: unanswered quote not saved", #state().last, 2)
+-- review from the hub comes back to the hub
+reset()
+add("r1", "b1", "v1", ""); add("r2", "b1", "v1", "", "review", { "1" })
+eq("hub review dropped", #state().notes, 1)
+eq("hub again after review", asked[5].title, "Saved · 1 noted")
+eq("hub: no undo once dropped", asked[5].items[#asked[5].items].id, "review")
+-- review from the picker comes back to the picker
+reset()
+add("r3", "b1", "v1", ""); add("r4", "b1", "review", { "1" }, "v2", "")
+eq("picker review -> picker -> save", #state().notes, 2)
+-- undo from the hub takes the save back and asks again
+reset()
+add("u1", "b1", "v1", "", "undo", "v3", "meant no")
+eq("hub undo -> answer again", last_note().note, "no — meant no")
+eq("hub undo: one note", #state().notes, 1)
+add("u1", "b1", "v2", "", "undo", NIL)
+eq("hub undo of a replace puts the earlier note back", last_note().note, "no — meant no")
+eq("hub undo of a replace: one note", #state().notes, 1)
 
 -- metadata and replace
 reset()
-add("same", "b1", "v1")
+add("same", "b1", "v1", "")
 local n = last_note()
 eq("block_id", n.block_id, "b1"); eq("session_id", n.session_id, "s1")
 eq("timestamp", n.at:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$") ~= nil, true)
-add("other", "b1", "v1")
+add("other", "b1", "v1", "")
 add("same", "b1", "v3", "changed my mind")
 eq("replace keeps count", #state().notes, 2)
 eq("replace in place", state().notes[1].note, "no — changed my mind")
-add("same", "b2", "v1")
+add("same", "b2", "v1", "")
 eq("other block adds", #state().notes, 3)
-answers, asked = { "v1" }, {}
+answers, asked = { "v1", "" }, {}
 rex.invoke("annotate_add", { quote = "same" })
-answers, asked = { "v1" }, {}
+answers, asked = { "v1", "" }, {}
 rex.invoke("annotate_add", { quote = "same" })
 eq("no block: never replaces", #state().notes, 5)
+answers, asked = {}, {}
+local r = rex.invoke("annotate_add", { quote = "scripted", note = "yes", block_id = "b1" })
+eq("note arg: no prompt", #asked, 0)
+eq("note arg: count", r and r.count, 6)
 
 -- paste, copy, drop, undo
 reset()
-add("a", "b1", "v1"); add("b", "b1", "v2")
+add("a", "b1", "v1", ""); add("b", "b1", "v2", "")
 pasted = {}
 rex.invoke("annotate_paste", {})
 eq("paste sent", #pasted, 1)
 eq("paste starts with a blank line", pasted[1].p.event.payload.text:sub(1, 34), "\n\nAnnotations on the output above:")
 eq("paste empties", #state().notes, 0)
 eq("paste keeps last", #state().last, 2)
-add("c", "b1", "v1")
+add("c", "b1", "v1", "")
 rex.invoke("annotate_undo", {})
 eq("undo restores", #state().notes, 3)
 eq("undo order", state().notes[1].quote .. state().notes[2].quote .. state().notes[3].quote, "abc")
@@ -171,7 +227,7 @@ eq("undo: no duplicate", #state().notes, 3)
 
 -- an older bare-array state file still loads
 local f = io.open(STATE .. "/rex-annotate.json", "w"); f:write('[{"quote":"old","note":"yes"}]'); f:close()
-add("new", "b1", "v1")
+add("new", "b1", "v1", "")
 eq("legacy array migrates", #state().notes, 2)
 
 -- the watcher passes the selection's block and session

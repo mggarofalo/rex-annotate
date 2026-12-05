@@ -56,21 +56,30 @@ rex config reload
 
 **Select to annotate:** select text in any pane, and a prompt opens as soon as you let go. Its title counts your notes so far (`Annotate · 3 noted`). It offers these rows:
 
-| Row | Note | Picking it |
+| Row | Note | The field asks for |
 | --- | --- | --- |
-| `y  yes, do it` | yes | saves |
-| `?  explain / why?` | explain this to me | saves |
-| `n  no, that's wrong` | no | asks what's actually true |
-| `c  change this` | change this: | asks what to change |
-| `i  context / FYI` | context: | asks what the agent should know |
-| `…  note` | your own words | asks for them |
-| `“the quote”` | | edits the quote |
+| `y  yes, do it` | yes | anything to add |
+| `?  explain / why?` | explain this to me | what's unclear |
+| `n  no, that's wrong` | no | what's actually true |
+| `c  change this` | change this: | what to change |
+| `i  context / FYI` | context: | what the agent should know |
+| `…  note` | your own words | your words |
+| `“the quote”` | | the quote, to fix it |
 
-In a field, Enter with nothing typed saves the bare answer, and Escape goes back to the rows.
+Every type opens a field for a few words more: `no` and `revert that` save `no — revert that`. Enter with nothing typed saves the bare answer, and Escape goes back to the rows. Anything you type into the prompt itself and choose with `Use "…"` is saved as your own note, exactly as typed. Escape in the prompt skips the selection: the text is still copied, and nothing is noted.
 
-Typing is faster. A row's key alone answers it, and the key, a space and more words adds them: `n revert that, not what I meant` saves `no — revert that, not what I meant`, and `c drop the events` saves `change this: drop the events`. Anything else you type is saved as your own note. Keys are case-sensitive, so a note that starts with `I think` stays as typed. Escape skips the selection: the text is still copied, and nothing is noted.
+After you save, the prompt stays open with your next step. Its title says `Saved · 3 noted`, and its first row shows what you saved. The rows below it:
 
-The last row shows the quote you're answering; pick it to fix the quote. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and so is that row.
+| Row | Does |
+| --- | --- |
+| `saved: no — revert that` | closes the prompt, to keep annotating (so does Escape) |
+| `paste 3 notes into “<pane>”` | pastes them into the pane you selected from |
+| `review 3 notes` | lists them, to drop some; then back here |
+| `undo: take this note back` | removes it and asks about the same quote again |
+
+Once you have notes, the paste and review rows also sit at the bottom of the first prompt, so you can paste before answering the selection.
+
+The quote row shows the quote you're answering; pick it to fix the quote. If the selection holds `⎿`, or `│` without a table's other rules, it likely crossed a pane border or a tool row's gutter, so the prompt is marked ⚠ and so is that row.
 
 Selecting the same text in the same pane again replaces your earlier answer, so you can change your mind.
 
@@ -78,7 +87,7 @@ This is on from the moment your config loads. `cmd+shift+m` turns it off, and ag
 
 There is no side pane while you annotate. `cmd+shift+r` lists the notes so far, to review or drop some.
 
-When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
+When you're done, pick the paste row, or press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Pasting or copying empties the list; **Annotate: Undo** in the palette brings it back, and also undoes a drop in review.
 
 Every action is also in the command palette, under **Annotate**.
 
@@ -86,7 +95,7 @@ Selections inside programs that handle the mouse themselves, such as Claude Code
 
 ## Configure
 
-Every key and every canned response can be changed. A response is a string, or a table: `key` (what you type), `note` (what it saves), `label` (the row's words, default the note), `placeholder` (the hint for added words) and `ask = true` (picking the row asks for more words). The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
+Every key and every canned response can be changed. A response is a string, or a table: `key` (shown before the row, so typing it finds the row), `note` (what it saves), `label` (the row's words, default the note) and `placeholder` (the hint in the field for added words). The `…  note` row is always there. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and bind undo:
 
 ```lua
 require("annotate").setup{
@@ -110,9 +119,9 @@ require("annotate").setup{
   verdicts = {
     { key = "y", label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
     { key = "?", label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
-    { key = "n", label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant", ask = true },
-    { key = "c", label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", ask = true },
-    { key = "i", label = "context / FYI", note = "context:", placeholder = "what the agent should know", ask = true },
+    { key = "n", label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
+    { key = "c", label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…" },
+    { key = "i", label = "context / FYI", note = "context:", placeholder = "what the agent should know" },
   },
   watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
   rex = nil, -- path to the rex binary, if it isn't found on its own
