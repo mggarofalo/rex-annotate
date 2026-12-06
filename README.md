@@ -56,7 +56,7 @@ rex config reload
 
 Notes belong to the pane you selected them in. The count, review, paste and copy cover that pane's notes only, so answers to one agent never land in another's prompt. Closing a pane drops its notes for good; a conversation resumed in a new pane starts with none.
 
-**Select to annotate:** select text in any pane (in vim or another program that handles the mouse, see below), and a prompt opens as soon as you let go. Its title counts this pane's notes so far (`Annotate · 3 noted here`). Its first row is the quote you're answering (`“Mock the auth server…”`, subtitle `skip: save nothing`): the palette always highlights the first row, so a stray Enter lands there and saves nothing. The five responses follow:
+**Select to annotate:** select text in any pane (in vim or another program that handles the mouse, see below), and a prompt opens a moment after you let go (0.3 s, so a double or triple click opens one prompt for the word or line it ends on, not one per click). Its title counts this pane's notes so far (`Annotate · 3 noted here`). Its first row is the quote you're answering (`“Mock the auth server…”`, subtitle `skip: save nothing`): the palette always highlights the first row, so a stray Enter lands there and saves nothing. The five responses follow:
 
 | Row | Note | The field asks for |
 | --- | --- | --- |
@@ -136,6 +136,7 @@ require("annotate").setup{
     { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
   },
   watch = true, -- prompt on every selection; false: copy, then cmd+shift+a
+  debounce = 0.3, -- seconds a selection must stay the latest before it prompts
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
@@ -152,7 +153,7 @@ A note added without `block_id` belongs to no pane: review and copy in any pane 
 
 ## How it works
 
-Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`, from Claude Code panes only: it asks Rex for the pane's foreground process and program status first) it reads the text at once (Rex keeps a large copy only a minute or so) and starts `annotate_add` with it, without waiting. A newer selection stops the one still asking, and Rex closes a prompt whose action stopped. When Rex reports a pane closed (`block_closed`), the watcher drops that pane's notes. If it wasn't running then, the next annotate action drops notes whose session no longer lists their pane; notes whose session can't be found (a destroyed session, or another server's) are kept. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; `cmd+shift+m` twice restarts it, which picks up a changed watcher.
+Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`, from Claude Code panes only: it asks Rex for the pane's foreground process and program status first) it reads the text at once (Rex keeps a large copy only a minute or so). Once no newer selection has come for `debounce` seconds (0.3 by default), it starts `annotate_add` with the latest text, without waiting for it: a triple click copies the word and then the line, and only the line asks. The same text copied twice within a second or two asks once. A newer selection stops the one still asking, and Rex closes a prompt whose action stopped. When Rex reports a pane closed (`block_closed`), the watcher drops that pane's notes. If it wasn't running then, the next annotate action drops notes whose session no longer lists their pane; notes whose session can't be found (a destroyed session, or another server's) are kept. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; `cmd+shift+m` twice restarts it, which picks up a changed watcher or `debounce`.
 
 ## Test
 
