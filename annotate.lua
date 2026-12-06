@@ -210,9 +210,11 @@ end
 -- The server's PATH is minimal on macOS, so also try the app's own copy.
 local function rex_bin(override)
   for _, bin in ipairs({ override or "rex",
-    os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" }) do
-    local r = rex.exec({ bin, "version" })
-    if r and r.ok then return bin end
+    os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+    "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" }) do
+    -- rex.exec can raise for a program missing from PATH, rather than return not-ok.
+    local ran, r = pcall(rex.exec, { bin, "version" })
+    if ran and r and r.ok then return bin end
   end
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
