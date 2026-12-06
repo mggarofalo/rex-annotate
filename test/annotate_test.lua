@@ -21,7 +21,8 @@ local function answer()
 end
 rex.ui.pick = function(t) asked[#asked + 1] = t; return answer() end
 rex.ui.input = function(t) asked[#asked + 1] = t; return answer() end
-rex.bind = function() end
+local binds = {}
+rex.bind = function(key, action) binds[key] = action end
 -- The server, stubbed. live: each session's blocks (a session missing here
 -- isn't found). plain: blocks whose program has bracketed paste off.
 local live, plain, attached = {}, {}, {}
@@ -53,9 +54,12 @@ rex.block.call = function(_, method, p)
   end
 end
 local real_exec = rex.exec
+-- the clipboard: board.text is what pbpaste returns; board.reads counts reads
+local board = { text = "", reads = 0 }
 -- callable, keeping rex.exec.start
 rex.exec = setmetatable({ start = real_exec.start }, { __call = function(_, argv, o)
   if argv[1] == "pbcopy" then copied[#copied + 1] = o.stdin; return { ok = true } end
+  if argv[1] == "pbpaste" then board.reads = board.reads + 1; return { ok = true, stdout = board.text } end
   return real_exec(argv, o)
 end })
 -- mutate in place: the stubs above hold these tables
@@ -72,6 +76,7 @@ rex.action = function(def) actions[def.name] = def end
 local function invoke(name, args, ctx) return actions[name].run(ctx or {}, args or {}) end
 
 local M = dofile("annotate.lua")
+local src = io.open("annotate.lua"):read("*a")
 M.setup{ watch = false }
 
 local function state()
@@ -162,6 +167,175 @@ eq("claude: vim", M.claude_pane(pane(fg("vim", "/usr/bin/vim"))), false)
 eq("claude: process fails", M.claude_pane(pane("error")), true)
 eq("claude: no foreground", M.claude_pane(pane({})), true)
 eq("claude: status unknown", M.claude_pane(pane(fg("vim", "/usr/bin/vim"), "error")), true)
+-- pane_kind: the same check, with unknown kept apart
+eq("kind: claude", M.pane_kind(pane(fg("claude", "/bin/sh"))), "claude")
+eq("kind: vim", M.pane_kind(pane(fg("vim", "/usr/bin/vim"))), "other")
+eq("kind: process fails", M.pane_kind(pane("error")), nil)
+eq("kind: status unknown", M.pane_kind(pane(fg("vim", "/usr/bin/vim"), "error")), nil)
+
+-- the last-selection file
+local LASTF = STATE .. "/rex-annotate-last.json"
+local function last_file()
+  local f = io.open(LASTF)
+  if not f then return nil end
+  local t = rex.json.decode(f:read("*a")); f:close()
+  return t
+end
+local function put_last(t) local f = io.open(LASTF, "w"); f:write(rex.json.encode(t)); f:close() end
+os.remove(LASTF)
+eq("records: none without a file", next(M.records()), nil)
+M.record("b1", "s1", "first", 1000)
+eq("records: written", last_file().b1.text, "first")
+eq("records: session and time", last_file().b1.session_id .. "|" .. last_file().b1.at, "s1|1000")
+local mode = real_exec({ "stat", "-f", "%Lp", LASTF }).stdout:gsub("%s", "")
+eq("records: file mode 0600", mode, "600")
+M.record("b1", "s1", "second", 1001)
+eq("records: one per pane, replaced", last_file().b1.text, "second")
+M.record("b2", "s1", "other", 1002)
+eq("records: two panes", (last_file().b1 and last_file().b2) and "both", "both")
+eq("records: within ten minutes", M.records(1001 + 600).b1 ~= nil, true)
+eq("records: expired after ten minutes", M.records(1001 + 601).b1, nil)
+M.record("b3", "s1", "later", 1001 + 601)
+eq("records: a write drops expired ones", last_file().b1, nil)
+local f = io.open(LASTF, "w"); f:write("{bad"); f:close()
+eq("records: bad JSON is none", next(M.records()), nil)
+M.record("b1", "s1", "after bad")
+eq("records: a write replaces bad JSON", last_file().b1.text, "after bad")
+eq("unrecord: other text stays", M.unrecord("b1", "something else"), false)
+eq("unrecord: matching text goes", M.unrecord("b1", "after bad"), true)
+eq("unrecord: gone", last_file().b1, nil)
+local notes_before = io.open(STATE .. "/rex-annotate.json") and io.open(STATE .. "/rex-annotate.json"):read("*a")
+M.record("b2", "s1", "x", 2000)
+eq("records: the notes file is untouched", io.open(STATE .. "/rex-annotate.json") and io.open(STATE .. "/rex-annotate.json"):read("*a"), notes_before)
+M.note_mode("ask", 3000)
+local mf = io.open(STATE .. "/rex-annotate-mode.json"); local mt = rex.json.decode(mf:read("*a")); mf:close()
+eq("mode file", mt.mode .. "|" .. mt.at, "ask|3000")
+
+-- the add key: the focused pane's record, else the newest, else the clipboard
+local now = os.time()
+local function press(block, ...)
+  answers, asked = { ... }, {}
+  return invoke("annotate_add", {}, { session_id = "s1", block_id = block })
+end
+reset(); put_last({ b1 = { text = "mine", session_id = "s1", at = now - 5 },
+  b2 = { text = "theirs", session_id = "s1", at = now - 1 } })
+board.text, board.reads = "a url", 0
+press("b1", "v1", "")
+eq("add key: the focused pane's record", last_note().quote, "mine")
+eq("add key: the note names its pane", last_note().block_id, "b1")
+eq("add key: own record keeps the plain subtitle", asked[1].items[1].subtitle, "skip: save nothing")
+eq("add key: no clipboard read with a record", board.reads, 0)
+eq("save ends the record", last_file().b1, nil)
+eq("save leaves other panes' records", last_file().b2.text, "theirs")
+put_last({ b1 = { text = "titled", session_id = "s1", at = now - 180 } })
+press("b9", "v1", "")
+eq("add key: another pane's record", last_note().quote, "titled")
+eq("add key: attributed to the record's pane", last_note().block_id .. "|" .. last_note().session_id, "b1|s1")
+eq("add key: subtitle names the pane and age", asked[1].items[1].subtitle, "from “agent pane” · 3 min ago · skip: save nothing")
+put_last({ b2 = { text = "untitled", session_id = "s1", at = now - 20 } })
+press("b9", NIL)
+eq("add key: untitled pane, seconds", asked[1].items[1].subtitle:match("^from another pane · %d+ s ago · skip: save nothing$") ~= nil, true)
+eq("escape keeps the record", last_file().b2.text, "untitled")
+put_last({ b1 = { text = "old", session_id = "s1", at = now - 700 } })
+board.text, board.reads = "clip text", 0
+reset(); press("b2", "v1", "")
+eq("add key: expired record, clipboard instead", last_note().quote, "clip text")
+eq("add key: clipboard attributed to the focused pane", last_note().block_id, "b2")
+eq("add key: clipboard read once", board.reads, 1)
+os.remove(LASTF); board.text = ""
+local n_before = #state().notes
+press("b2")
+eq("add key: nothing at all opens nothing", #asked, 0)
+eq("add key: nothing at all saves nothing", #state().notes, n_before)
+put_last({ b1 = { text = "recorded", session_id = "s1", at = now } })
+add("scripted", "b2", "v1", "")
+eq("scripted quote reads no record", last_note().quote, "scripted")
+eq("scripted quote leaves records", last_file().b1.text, "recorded")
+os.remove(LASTF)
+
+-- keys: last is a second key for add
+for k in pairs(binds) do binds[k] = nil end
+M.setup{ watch = false }
+eq("key: cmd+shift+a", binds["cmd+shift+a"], "annotate_add")
+eq("key: alt+shift+cmd+a", binds["alt+shift+cmd+a"], "annotate_add")
+for k in pairs(binds) do binds[k] = nil end
+M.setup{ watch = false, keys = { add = false } }
+eq("key: add unbound", binds["cmd+shift+a"], nil)
+eq("key: alt chord stays", binds["alt+shift+cmd+a"], "annotate_add")
+M.setup{ watch = false }
+
+-- the mode key: restarts the watcher in the other mode, notes the mode,
+-- and opens a one-row prompt only outside Claude Code
+do
+  local PIDF = STATE .. "/rex-annotate-watch.pid"
+  local starts, kills, ps_mode = {}, {}, nil
+  local saved_exec, saved_call = rex.exec, rex.block.call
+  rex.exec = setmetatable({ start = function(argv, o) starts[#starts + 1] = { argv = argv, opts = o }; return {} end },
+    { __call = function(_, argv, o)
+      if argv[1] == "ps" then
+        if not ps_mode then return { ok = false, stdout = "" } end
+        return { ok = true, stdout = 'rex do --all -e local MODE = "' .. ps_mode .. '" -- rex-annotate watcher\n' }
+      end
+      if argv[1] == "kill" then kills[#kills + 1] = argv[2]; return { ok = true } end
+      if argv[2] == "version" then return { ok = true } end
+      return saved_exec(argv, o)
+    end })
+  local kind = "claude"
+  rex.block.call = function(_, method)
+    if kind == "unknown" then return nil end
+    if method == "process" then
+      return { foreground = { argv0 = kind == "claude" and "claude" or "zsh", invoked_path = "/bin/x", pid = 1, name = "x" } }
+    end
+    if method == "program_status" then return { records = {} } end
+  end
+  local function mode_file()
+    local f = io.open(STATE .. "/rex-annotate-mode.json"); local t = rex.json.decode(f:read("*a")); f:close(); return t
+  end
+  local function press_mode(running)
+    ps_mode = running
+    if running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
+    answers, asked = { NIL }, {}
+    return invoke("annotate_mode", {}, { session_id = "s1", block_id = "b1" })
+  end
+  local r = press_mode("record")
+  eq("mode key: record -> ask", r.mode, "ask")
+  eq("mode key: old watcher stopped", kills[#kills], "4242")
+  eq("mode key: new watcher in ask mode", starts[#starts].argv[#starts[#starts].argv]:match('^local MODE = "(%a+)"'), "ask")
+  eq("mode key: started detached", starts[#starts].opts.detach, true)
+  eq("mode key: mode file", mode_file().mode, "ask")
+  eq("mode key: mode file time", math.abs(mode_file().at - os.time()) <= 1, true)
+  eq("mode key: no prompt in a Claude pane", #asked, 0)
+  kind = "shell"
+  r = press_mode("ask")
+  eq("mode key: ask -> record", r.mode, "record")
+  eq("mode key: prompt in a shell pane", asked[1] and asked[1].title, "annotate: record")
+  eq("mode key: the prompt has one row", asked[1] and #asked[1].items, 1)
+  kind = "unknown"
+  os.remove(PIDF)
+  local nkill = #kills
+  r = press_mode(nil)
+  eq("mode key: none running starts record", r.mode, "record")
+  eq("mode key: nothing to kill", #kills, nkill)
+  eq("mode key: prompt when the pane can't be described", asked[1] and asked[1].title, "annotate: record")
+  -- the mode file is only a notice: the watcher never reads it
+  eq("watcher never reads the mode file", src:match("local WATCHER = %[==%[\n(.-)%]==%]"):find("rex-annotate-mode", 1, true), nil)
+  -- config load: watch picks the mode; true means record; a running watcher is kept
+  local function load_with(watch, running)
+    os.remove(PIDF); ps_mode = running
+    if running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
+    local n = #starts
+    M.setup{ watch = watch }
+    return #starts > n and starts[#starts].argv[#starts[#starts].argv]:match('^local MODE = "(%a+)"') or "none"
+  end
+  eq("watch default starts record", load_with(nil), "record")
+  eq("watch true starts record", load_with(true), "record")
+  eq("watch ask starts ask", load_with("ask"), "ask")
+  eq("watch false starts none", load_with(false), "none")
+  eq("reload keeps a running watcher", load_with("ask", "record"), "none")
+  M.setup{ watch = false }
+  rex.exec, rex.block.call = saved_exec, saved_call
+  os.remove(PIDF)
+end
 
 -- typed text is a note as typed, never read as a type
 reset()
@@ -598,6 +772,7 @@ set(attached, {})
 from("b1", "annotate_review")
 eq("sweep attaches to the other session", table.concat(attached, ","), "s2")
 
+
 -- an older bare-array state file still loads
 local f = io.open(STATE .. "/rex-annotate.json", "w"); f:write('[{"quote":"old","note":"yes"}]'); f:close()
 add("new", "b1", "v1", "")
@@ -606,8 +781,9 @@ eq("legacy array migrates", #state().notes, 2)
 -- the watcher: reads the quote at once, asks only for the latest selection
 -- once it settles, starts annotate_add without waiting, kills the one still
 -- asking, and forgets closed panes
-local src = io.open("annotate.lua"):read("*a")
-local w = src:match("local WATCHER = %[==%[\n(.-)%]==%]"):format(STATE .. "/w.pid", "/fake/rex", "annotate.lua", "0.3")
+local wsrc = src:match("local WATCHER = %[==%[\n(.-)%]==%]")
+local function watcher(mode) return wsrc:format(mode, STATE .. "/w.pid", "/fake/rex", "annotate.lua", "0.3") end
+local w = watcher("ask")
 local handlers, started, killed = {}, {}, 0
 local real_on, real_every, real_after, real_start = rex.on, rex.every, rex.after, rex.exec.start
 rex.on = function(name, fn) handlers[name] = fn end
@@ -694,6 +870,27 @@ handlers["terminal.selection_copied"]({ session_id = "S", block_id = "V" }, { te
 settle()
 eq("vim selection: annotate_add", #started, before_start + 1)
 eq("vim selection quote", started[#started].argv[6], "quote=vim selection")
+eq("ask mode records too", last_file().V.text, "vim selection")
+-- record mode: records, opens nothing
+os.remove(LASTF)
+assert((loadstring or load)(watcher("record")))()
+before = #started
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "to paste elsewhere" })
+settle()
+eq("record mode: no annotate_add", #started, before)
+eq("record mode: recorded", last_file().B.text .. "|" .. last_file().B.session_id, "to paste elsewhere|S")
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "word" })
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "the whole line" })
+settle()
+eq("record mode: triple click records the line", last_file().B.text, "the whole line")
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { text = "yanked" })
+settle()
+eq("record mode: a vim yank is not recorded", last_file().V, nil)
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "   " })
+settle()
+eq("record mode: blank copy ignored", last_file().B.text, "the whole line")
+handlers["block_closed"]({ session_id = "S" }, { block_id = "B" })
+eq("watcher: block_closed ends the pane's record", last_file().B, nil)
 reset()
 note("w1", "b1"); note("w2", "b2")
 handlers["block_closed"]({ session_id = "s1" }, { block_id = "b1" })
@@ -716,6 +913,14 @@ for _, bad in ipairs({ -1, "0.3", 0 / 0, math.huge }) do
   end
 end
 if not pcall(M.setup, { watch = false, debounce = 0 }) then out[#out + 1] = "FAIL setup refuses debounce 0" end
+-- setup checks watch
+for _, bad in ipairs({ "often", 1, "Record" }) do
+  if pcall(M.setup, { watch = bad }) then out[#out + 1] = "FAIL setup accepts watch " .. tostring(bad) end
+end
+local ok_w, err_w = pcall(M.setup, { watch = "often" })
+if ok_w or not tostring(err_w):find('"record", "ask" or false', 1, true) then
+  out[#out + 1] = "FAIL watch error names the allowed values: " .. tostring(err_w)
+end
 reset()
 local failed = #out
 out[#out + 1] = failed == 0 and "all passed" or (failed .. " failed")

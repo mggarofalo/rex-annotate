@@ -4,13 +4,16 @@
 --   require("annotate").setup{
 --     keys = { add = "alt+a", undo = "alt+z" }, -- false leaves a key unbound
 --     verdicts = { { label = "yes, do it", note = "yes" }, "looks good" },
---     watch = false,                           -- no modal on selection
+--     watch = "ask",                           -- prompt on every selection
 --     debounce = 0.3,                          -- seconds a selection must settle
 --   }
 --
 -- Select text in any pane (a program's own copy counts only in Claude Code)
--- and a prompt asks for a response: yes, explain,
--- no, change this, context. Its first row is the quote itself, which saves
+-- and it is recorded for that pane; nothing opens, so copying stays plain.
+-- The add key (alt+shift+cmd+a or cmd+shift+a) opens a prompt for the
+-- focused pane's last selection, else the newest of any pane, else the
+-- clipboard, and asks for a response: yes, explain, no, change this,
+-- context. In ask mode (the mode key) every selection opens it at once. Its first row is the quote itself, which saves
 -- nothing, so a stray Enter can't. Each response opens a field for more
 -- words (Enter alone saves the bare response, except where the response
 -- needs text); text typed into the prompt is a note as typed. After a save
@@ -20,15 +23,15 @@
 -- it, and Copy Notes puts them on the clipboard. Either one takes them off
 -- the list, and Restore Notes brings them back. Review lists a pane's notes
 -- to paste, copy, restore or clear them, or to edit, retype or delete one.
--- Closing a pane drops its notes. With watch off, copy the text and press
--- the add key.
+-- Closing a pane drops its notes and its record.
 
 local M = {}
 
 M.defaults = {
   keys = {
-    mode = "cmd+shift+m",       -- turn the selection prompt on or off
-    add = "cmd+shift+a",        -- annotate the copied text
+    mode = "cmd+shift+m",       -- switch between record and ask
+    add = "cmd+shift+a",        -- annotate the last selection
+    last = "alt+shift+cmd+a",   -- the same, on a second key
     paste = "cmd+shift+enter",  -- paste the focused pane's notes into it
     copy = false,               -- copy the focused pane's notes to the clipboard
     review = "cmd+shift+r",     -- review the focused pane's notes: paste, copy, edit, delete
@@ -44,7 +47,10 @@ M.defaults = {
     { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", required = true },
     { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
   },
-  watch = true, -- ask on every selection, from the moment the config loads
+  -- what the watcher started at config load does with a selection:
+  -- "record" keeps it for the add key, "ask" also opens the prompt, false
+  -- starts no watcher. true means "record".
+  watch = "record",
   -- seconds a selection must stay unchanged before it asks: a double or
   -- triple click copies the word first, then the line
   debounce = 0.3,
@@ -113,18 +119,102 @@ end
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
+-- Writes text to path through a temp file that mktemp creates 0600, then
+-- renames it into place, so a reader never sees half a file and only the
+-- owner can read it.
+local function write_private(path, text)
+  rex.exec({ "mkdir", "-p", DIR })
+  local r = rex.exec({ "mktemp", path .. ".XXXXXX" })
+  local tmp = assert(r and r.ok and r.stdout:gsub("%s+$", ""), "annotate: can't make a temp file in " .. DIR)
+  local f = assert(io.open(tmp, "w"))
+  f:write(text)
+  f:close()
+  assert(os.rename(tmp, path))
+end
+
+-- The last selection of each pane: { [block_id] = { text, session_id, at } },
+-- at in seconds since the epoch. Its own file, so the watcher's frequent
+-- writes never race the notes file, and the Claude Code mod can stat it.
+-- Selected text can be anything, a secret too: the file is 0600 and a
+-- record is kept 10 minutes at most.
+local LAST = DIR .. "/rex-annotate-last.json"
+M.RECORD_TTL = 600
+
+-- The live records; a missing or unreadable file means none.
+function M.records(now)
+  now = now or os.time()
+  local f = io.open(LAST)
+  if not f then return {} end
+  local t = rex.json.decode(f:read("*a")) -- nil when it isn't JSON
+  f:close()
+  local out = {}
+  if type(t) ~= "table" then return out end
+  for id, r in pairs(t) do
+    if type(r) == "table" and type(r.text) == "string" and type(r.at) == "number"
+      and now - r.at <= M.RECORD_TTL then
+      out[id] = r
+    end
+  end
+  return out
+end
+
+local function save_records(t)
+  write_private(LAST, next(t) == nil and "{}" or rex.json.encode(t))
+end
+
+-- Keeps text as the pane's latest selection. Expired records go too.
+function M.record(block_id, session_id, text, now)
+  if not block_id then return end
+  now = now or os.time()
+  local t = M.records(now)
+  t[block_id] = { text = text, session_id = session_id, at = now }
+  save_records(t)
+end
+
+-- Ends the pane's record; with text, only when the record holds that text
+-- (trimmed). Returns whether one went.
+function M.unrecord(block_id, text)
+  local t = M.records()
+  local r = block_id and t[block_id]
+  if not r or (text and trim(r.text) ~= text) then return false end
+  t[block_id] = nil
+  save_records(t)
+  return true
+end
+
+-- The record the add key annotates: the focused pane's, else the newest of
+-- any pane. Returns the record and its block id.
+function M.last_selection(block_id, now)
+  local t = M.records(now)
+  if block_id and t[block_id] then return t[block_id], block_id end
+  local best, best_id
+  for id, r in pairs(t) do
+    if not best or r.at > best.at then best, best_id = r, id end
+  end
+  return best, best_id
+end
+
+-- The mode key writes the new mode here for the Claude Code mod to show.
+-- Nothing reads it back: the watcher's mode is the argument it started with.
+local MODE_FILE = DIR .. "/rex-annotate-mode.json"
+function M.note_mode(mode, now)
+  write_private(MODE_FILE, rex.json.encode({ mode = mode, at = now or os.time() }))
+end
+
 -- The selection watcher: config actions can't hear events, so a `rex do`
--- script runs on this machine (where the actions and the list live) and asks
--- annotate_add on every selection. There is no pane: the pidfile is the only
--- trace. A watcher that finds the pidfile gone, or naming another process,
--- stops: that is how the mode key stops it, and two that started at once
--- settle on the last one to write it.
+-- script runs on this machine (where the actions and the list live),
+-- records every selection, and in ask mode asks annotate_add about it. Its
+-- mode is the argument it was started with, in the first line of its script
+-- so ps shows it. There is no pane: the pidfile is the only trace. A watcher
+-- that finds the pidfile gone, or naming another process, stops: that is
+-- how the mode key replaces it, and two that started at once settle on the
+-- last one to write it.
 local PIDFILE = DIR .. "/rex-annotate-watch.pid"
--- this file, for the watcher to load M.forget from
+-- this file, for the watcher to load M.forget and M.record from
 local MODULE = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
 local MARK = "rex-annotate watcher" -- in the script text, so ps shows it
 local WATCHER = [==[
--- rex-annotate watcher
+local MODE = %q -- rex-annotate watcher
 local PIDFILE, REX, MODULE, DEBOUNCE = %q, %q, %q, %s
 local T = "com.superlogical.terminal"
 local A = dofile(MODULE)
@@ -147,11 +237,14 @@ end)
 -- mouse themselves (Claude Code, vim, …) copy with OSC 52: clipboard_written.
 -- Claude Code copies on release unless auto-copy is off in its /config.
 -- The text is read here, at once: a large copy is kept only a minute or so.
--- Only a selection that stays the latest for DEBOUNCE seconds asks: a
--- triple click copies the word, then the line, and only the line should ask.
--- annotate_add then runs without waiting, so a newer selection kills the
--- one still asking, which closes its prompt (Rex ends a prompt whose action
--- stopped waiting); a note it already saved stays saved.
+-- Only a selection that stays the latest for DEBOUNCE seconds counts: a
+-- triple click copies the word, then the line, and only the line should.
+-- It is recorded as its pane's last selection, for the add key and the
+-- Claude Code mod's hint. In ask mode annotate_add then runs without
+-- waiting, so a newer selection kills the one still asking, which closes
+-- its prompt (Rex ends a prompt whose action stopped waiting); a note it
+-- already saved stays saved. In record mode nothing opens, and a prompt the
+-- add key opened stays as it is.
 -- It starts detached: Rex kills a handler's undetached child when the
 -- handler returns, before annotate_add can open its prompt. A detached
 -- handle still answers running() and kill().
@@ -187,19 +280,24 @@ local function on_copy(method, only)
     local session_id, block_id = ctx.session_id, ctx.block_id
     pending = rex.after(DEBOUNCE, function()
       pending = nil
-      ask(session_id, block_id, text)
+      if owner() ~= me then return end
+      local ok, err = pcall(A.record, block_id, session_id, text)
+      if not ok then rex.log("warn", "annotate: selection not recorded: " .. tostring(err)) end
+      if MODE == "ask" then ask(session_id, block_id, text) end
     end)
   end
 end
--- Rex's own selection asks in every pane, shells too. A program's copy asks
--- only from Claude Code: a vim yank or a TUI's copy button is not a note.
+-- Rex's own selection counts in every pane, shells too. A program's copy
+-- counts only from Claude Code: a vim yank or a TUI's copy button is not a
+-- note, and isn't kept in the record file either.
 rex.on("terminal.selection_copied", on_copy("blob_read"))
 rex.on("terminal.clipboard_written", on_copy("clipboard_read", A.claude_pane))
--- A closed pane's notes go at once. One close can be reported twice, and a
+-- A closed pane's notes and record go at once. One close can be reported twice, and a
 -- closed window, floating layer or session reports each of its panes.
 rex.on("block_closed", function(_, ev)
   if owner() ~= me or not ev.block_id then return end
   A.forget(ev.block_id)
+  A.unrecord(ev.block_id)
 end)
 ]==]
 
@@ -211,12 +309,15 @@ local function read_pid()
   return pid
 end
 
--- The pid in the pidfile, when that process is still a watcher.
+-- The pid in the pidfile, when that process is still a watcher, and the
+-- mode it was started in (from its script, which ps shows).
 local function watcher_pid()
   local pid = read_pid()
   if not (pid and pid:match("^%d+$")) then return nil end
-  local r = rex.exec({ "ps", "-o", "command=", "-p", pid })
-  if r and r.ok and r.stdout:find(MARK, 1, true) then return pid end
+  local r = rex.exec({ "ps", "-ww", "-o", "command=", "-p", pid })
+  if r and r.ok and r.stdout:find(MARK, 1, true) then
+    return pid, r.stdout:match('local MODE = "(%a+)" %-%- ' .. MARK:gsub("%-", "%%-"))
+  end
 end
 
 local function stop_watcher()
@@ -270,29 +371,35 @@ function M.garbled(s)
   return true
 end
 
--- Whether the pane's foreground program is Claude Code: its argv0 or the
+-- What the pane's foreground program is: "claude" when its argv0 or the
 -- path it was started by is `claude`, or a root Program Status record says
 -- `claude-code` and was reported by that same process (a record left by a
--- Claude that has exited doesn't count). When Rex can't say what the pane
--- runs, it counts as Claude: a stray prompt costs an Escape, a missed one
--- loses a selection. call: rex.block.call.
-function M.claude_pane(call, session_id, block_id)
+-- Claude that has exited doesn't count); "other" when Rex says it runs
+-- something else; nil when Rex can't say. call: rex.block.call.
+function M.pane_kind(call, session_id, block_id)
   local p = { session_id = session_id, block_id = block_id }
   local ok, r = pcall(call, TERMINAL, "process", p)
   local fg = ok and type(r) == "table" and r.foreground
-  if type(fg) ~= "table" then return true end
+  if type(fg) ~= "table" then return nil end
   local function base(s) return type(s) == "string" and s:match("([^/]+)$") or nil end
-  if base(fg.argv0) == "claude" or base(fg.invoked_path) == "claude" then return true end
+  if base(fg.argv0) == "claude" or base(fg.invoked_path) == "claude" then return "claude" end
   local ok2, st = pcall(call, TERMINAL, "program_status", p)
-  if not (ok2 and type(st) == "table" and type(st.records) == "table") then return true end
+  if not (ok2 and type(st) == "table" and type(st.records) == "table") then return nil end
   for _, rec in ipairs(st.records) do
     local o = rec.owner
     if rec.id == nil and rec.effective_app == "claude-code" and type(o) == "table" and o.pid == fg.pid
       and (o.name == nil or fg.name == nil or o.name == fg.name) then
-      return true
+      return "claude"
     end
   end
-  return false
+  return "other"
+end
+
+-- The copy filter: whether a program's copy in this pane counts. When Rex
+-- can't say what the pane runs, it counts as Claude: a stray prompt costs an
+-- Escape, a missed one loses a selection.
+function M.claude_pane(call, session_id, block_id)
+  return M.pane_kind(call, session_id, block_id) ~= "other"
 end
 
 -- A type's note plus what the person added: "no — revert that", and after a
@@ -453,6 +560,12 @@ function M.setup(opts)
     if opts.keys and opts.keys[name] ~= nil then keys[name] = opts.keys[name] end
   end
   local rows = verdict_rows(opts.verdicts or M.defaults.verdicts)
+  local watch = opts.watch
+  if watch == nil then watch = M.defaults.watch end
+  if watch == true then watch = "record" end
+  if watch ~= false and watch ~= "record" and watch ~= "ask" then
+    error('annotate: watch must be "record", "ask" or false', 2)
+  end
   local debounce = opts.debounce
   if debounce == nil then debounce = M.defaults.debounce end
   if type(debounce) ~= "number" or not (debounce >= 0 and debounce < math.huge) then
@@ -671,13 +784,15 @@ function M.setup(opts)
   -- when the selection looks garbled. Every type opens a field for more
   -- words; Escape there comes back here, and so does Enter on an empty
   -- field for a type that needs text. Typed text is a note of its own, as
-  -- typed. Returns the quote (maybe edited) and the note; nil when skipped.
-  local function ask(quote, src)
+  -- typed. origin: words before the quote row's subtitle, naming where the
+  -- quote came from. Returns the quote (maybe edited) and the note; nil when
+  -- skipped.
+  local function ask(quote, src, origin)
     while true do
       local n = #of_pane(load().notes, src.block_id)
       local flagged = M.garbled(quote)
       local items = { { id = SKIP, title = (flagged and "⚠ " or "") .. "“" .. clip(quote, 40) .. "”",
-        subtitle = "skip: save nothing" } }
+        subtitle = (origin or "") .. "skip: save nothing" } }
       for _, r in ipairs(rows) do items[#items + 1] = { id = r.id, title = r.label, subtitle = r.placeholder } end
       if flagged then
         items[#items + 1] = { id = EDIT, title = "edit the quote", icon = "document",
@@ -748,25 +863,49 @@ function M.setup(opts)
     end
   end
 
+  -- How long ago a record was made, in words: "40 s", "3 min".
+  local function age(at)
+    local d = math.max(0, os.time() - at)
+    return d < 60 and (d .. " s") or (math.floor(d / 60) .. " min")
+  end
+
+  -- What the add key annotates, with no quote given: the focused pane's
+  -- last selection, else the newest of any pane (origin names it), else the
+  -- clipboard. Returns the quote, its source pane and the origin words.
+  local function last_selection(ctx, focus)
+    local r, id = M.last_selection(focus.block_id)
+    if r and trim(r.text) ~= "" then
+      local src = { session_id = r.session_id, block_id = id }
+      local origin
+      if id ~= focus.block_id then
+        local name = pane_name(ctx, src)
+        origin = "from " .. (name and ("“" .. name .. "”") or "another pane") .. " · " .. age(r.at) .. " ago · "
+      end
+      return r.text, src, origin
+    end
+    local c = first_ok(READERS)
+    return c and c.stdout or "", focus
+  end
+
   rex.action{
     name = "annotate_add",
-    title = "Annotate: Add Note to Copied Text",
+    title = "Annotate: Add Note to Last Selection",
+    description = "The focused pane's last selection, else the newest from any pane, else the clipboard.",
     category = "Annotate",
     args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?" },
     run = function(ctx, args)
-      local quote = args.quote
+      -- a given quote (the watcher, a script) names its own pane; otherwise
+      -- the last selection does, or the focused pane for clipboard text
+      local quote, src, origin = args.quote, { session_id = args.session_id, block_id = args.block_id }, nil
       if not quote then
-        local r = first_ok(READERS)
-        quote = r and r.stdout or ""
+        quote, src, origin = last_selection(ctx,
+          { session_id = args.session_id or ctx.session_id, block_id = args.block_id or ctx.block_id })
       end
       quote = trim(quote)
       if quote == "" then
-        rex.log("warn", "annotate: clipboard is empty, copy a selection first")
+        rex.log("warn", "annotate: nothing selected and the clipboard is empty")
         return
       end
-      -- the watcher names the selection's pane; the add key, the focused one
-      local src = args.quote and { session_id = args.session_id, block_id = args.block_id }
-        or { session_id = args.session_id or ctx.session_id, block_id = args.block_id or ctx.block_id }
       src = { session_id = nonempty(src.session_id), block_id = nonempty(src.block_id) }
 
       if args.note then
@@ -775,10 +914,12 @@ function M.setup(opts)
       end
       sweep(ctx)
       while true do
-        local q, note = ask(quote, src)
+        local q, note = ask(quote, src, origin)
         if note == nil then return end
         quote = q
         local it, old, count = add(quote, note, src)
+        -- the selection is annotated: the hint and the add key move on
+        pcall(M.unrecord, src.block_id, quote)
         if hub(ctx, it, old, src) ~= "again" then return { count = count, replaced = old ~= nil } end
       end
     end,
@@ -829,11 +970,11 @@ function M.setup(opts)
     end,
   }
 
-  local function start_watcher(server)
+  local function start_watcher(server, mode)
     local bin = rex_bin(opts.rex)
     local argv = { bin }
     if server then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
-    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(PIDFILE, bin, MODULE, tostring(debounce)) }) do
+    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(mode, PIDFILE, bin, MODULE, tostring(debounce)) }) do
       argv[#argv + 1] = a
     end
     rex.exec({ "mkdir", "-p", DIR })
@@ -842,27 +983,38 @@ function M.setup(opts)
 
   rex.action{
     name = "annotate_mode",
-    title = "Annotate: Toggle Prompt on Selection",
-    description = "While on, every selection asks for a note.",
+    title = "Annotate: Switch Record / Ask",
+    description = "Record: selections are kept for the add key and nothing opens. Ask: every selection also opens the prompt.",
     category = "Annotate",
     run = function(ctx)
-      if stop_watcher() then return { mode = "off" } end
-      start_watcher(ctx.server)
-      return { mode = "on", server = ctx.server }
+      local _, running = watcher_pid()
+      local mode = running == "record" and "ask" or "record"
+      stop_watcher()
+      start_watcher(ctx.server, mode)
+      -- Claude Code panes show the mode on the annotate mod's status line;
+      -- elsewhere a one-row prompt shows it, closed by Enter or Escape
+      local ok, err = pcall(M.note_mode, mode)
+      if not ok then rex.log("warn", "annotate: mode not noted: " .. tostring(err)) end
+      if M.pane_kind(rex.block.call, ctx.session_id, ctx.block_id) ~= "claude" then
+        rex.ui.pick{ title = "annotate: " .. mode, items = { { id = "ok", title = "annotate: " .. mode,
+          subtitle = mode == "ask" and "every selection opens the prompt" or "selections wait for the add key" } } }
+      end
+      return { mode = mode, server = ctx.server }
     end,
   }
 
-  -- On by default. A config load starts one only when none is running: a
-  -- reload keeps the one it has (it only calls annotate_add, which the reload
-  -- does refresh), and `rex config check`, which also runs this, can't stop
-  -- a working one. The mode key twice restarts it.
-  if opts.watch ~= false and not watcher_pid() then
-    local ok, err = pcall(start_watcher)
+  -- A config load starts one only when none is running: a reload keeps the
+  -- one it has, in its mode (it only calls the module and annotate_add,
+  -- which the reload does refresh), and `rex config check`, which also runs
+  -- this, can't stop a working one.
+  if watch and not watcher_pid() then
+    local ok, err = pcall(start_watcher, nil, watch)
     if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
   end
 
   for name, key in pairs(keys) do
-    if key then rex.bind(key, "annotate_" .. name) end
+    -- last is a second key for add, so either can be unbound alone
+    if key then rex.bind(key, "annotate_" .. (name == "last" and "add" or name)) end
   end
 end
 
