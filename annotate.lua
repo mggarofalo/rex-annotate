@@ -146,6 +146,9 @@ end)
 -- annotate_add then runs without waiting, so a newer selection kills the
 -- one still asking, which closes its prompt (Rex ends a prompt whose action
 -- stopped waiting); a note it already saved stays saved.
+-- It starts detached: Rex kills a handler's undetached child when the
+-- handler returns, before annotate_add can open its prompt. A detached
+-- handle still answers running() and kill().
 local prev, prev_at, open = nil, 0, nil
 -- only: when set, a check on the source pane, run before the text is read
 local function on_copy(method, only)
@@ -169,7 +172,7 @@ local function on_copy(method, only)
       "session_id=" .. tostring(ctx.session_id or ""), "block_id=" .. tostring(ctx.block_id or "") }) do
       argv[#argv + 1] = a
     end
-    open = rex.exec.start(argv)
+    open = rex.exec.start(argv, { detach = true })
   end
 end
 -- Rex's own selection asks in every pane, shells too. A program's copy asks
