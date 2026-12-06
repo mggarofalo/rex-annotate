@@ -611,8 +611,8 @@ local handlers, started, killed = {}, {}, 0
 local real_on, real_every, real_start = rex.on, rex.every, rex.exec.start
 rex.on = function(name, fn) handlers[name] = fn end
 rex.every = function() end
-rex.exec.start = function(argv)
-  local h = { argv = argv, alive = true }
+rex.exec.start = function(argv, o)
+  local h = { argv = argv, opts = o, alive = true }
   function h:running() return self.alive end
   function h:kill() self.alive = false; killed = killed + 1 end
   started[#started + 1] = h
@@ -630,6 +630,8 @@ assert((loadstring or load)(w))()
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "hello there" })
 eq("watcher starts annotate_add", started[1] and table.concat(started[1].argv, " "),
   "/fake/rex do -s S annotate_add quote=hello there session_id=S block_id=B")
+-- undetached, Rex kills it when the handler returns, before the prompt opens
+eq("watcher starts annotate_add detached", started[1] and started[1].opts and started[1].opts.detach, true)
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { id = "c1" })
 eq("watcher reads a large copy at once", read_calls, 1)
 eq("newer selection kills the open prompt", killed, 1)
