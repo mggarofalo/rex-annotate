@@ -603,14 +603,31 @@ local f = io.open(STATE .. "/rex-annotate.json", "w"); f:write('[{"quote":"old",
 add("new", "b1", "v1", "")
 eq("legacy array migrates", #state().notes, 2)
 
--- the watcher: reads the quote, starts annotate_add without waiting, kills
--- the one still asking, and forgets closed panes
+-- the watcher: reads the quote at once, asks only for the latest selection
+-- once it settles, starts annotate_add without waiting, kills the one still
+-- asking, and forgets closed panes
 local src = io.open("annotate.lua"):read("*a")
-local w = src:match("local WATCHER = %[==%[\n(.-)%]==%]"):format(STATE .. "/w.pid", "/fake/rex", "annotate.lua")
+local w = src:match("local WATCHER = %[==%[\n(.-)%]==%]"):format(STATE .. "/w.pid", "/fake/rex", "annotate.lua", "0.3")
 local handlers, started, killed = {}, {}, 0
-local real_on, real_every, real_start = rex.on, rex.every, rex.exec.start
+local real_on, real_every, real_after, real_start = rex.on, rex.every, rex.after, rex.exec.start
 rex.on = function(name, fn) handlers[name] = fn end
 rex.every = function() end
+-- fake timers: settle() fires the ones still waiting
+local timers = {}
+rex.after = function(seconds, fn)
+  local t = { seconds = seconds, fn = fn, live = true }
+  function t:cancel() self.live = false end
+  function t:active() return self.live end
+  timers[#timers + 1] = t
+  return t
+end
+local function settle()
+  local due = timers
+  timers = {}
+  for _, t in ipairs(due) do
+    if t.live then t.live = false; t.fn({ origin = "timer" }) end
+  end
+end
 rex.exec.start = function(argv, o)
   local h = { argv = argv, opts = o, alive = true }
   function h:running() return self.alive end
@@ -628,23 +645,53 @@ rex.block.call = function(t, method, p)
 end
 assert((loadstring or load)(w))()
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "hello there" })
+eq("watcher waits for the selection to settle", #started, 0)
+eq("watcher's wait is the debounce", timers[1] and timers[1].seconds, 0.3)
+settle()
 eq("watcher starts annotate_add", started[1] and table.concat(started[1].argv, " "),
   "/fake/rex do -s S annotate_add quote=hello there session_id=S block_id=B")
 -- undetached, Rex kills it when the handler returns, before the prompt opens
 eq("watcher starts annotate_add detached", started[1] and started[1].opts and started[1].opts.detach, true)
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { id = "c1" })
 eq("watcher reads a large copy at once", read_calls, 1)
+eq("the open prompt stays until the new selection settles", killed, 0)
+settle()
 eq("newer selection kills the open prompt", killed, 1)
 eq("newer selection opens one for the new quote", started[2] and started[2].argv[6], "quote=big copy")
 started[2].alive = false
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "third" })
+settle()
 eq("nothing to kill when the last one ended", killed, 1)
+-- a triple click: the word, then the line; only the line asks, in its pane
+local before = #started
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "word" })
+handlers["terminal.selection_copied"]({ session_id = "S2", block_id = "B2" }, { text = "the whole word line" })
+settle()
+eq("triple click asks once", #started, before + 1)
+eq("triple click asks for the line", started[#started].argv[6], "quote=the whole word line")
+eq("triple click asks in the line's pane", started[#started].argv[4] .. "|" .. started[#started].argv[8], "S2|block_id=B2")
+-- the same text twice in a row asks once, even spaced past the debounce
+before = #started
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "twice" })
+settle()
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "twice" })
+settle()
+eq("same text twice asks once", #started, before + 1)
+-- a stopped watcher's pending selection asks nothing
+before = #started
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "late" })
+os.rename(STATE .. "/w.pid", STATE .. "/w.pid.off")
+settle()
+os.rename(STATE .. "/w.pid.off", STATE .. "/w.pid")
+eq("stopped watcher: pending selection asks nothing", #started, before)
 -- a program's copy in a vim pane asks nothing and reads nothing; Rex's selection there does ask
 local before_start, before_read = #started, read_calls
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { id = "c9" })
+settle()
 eq("vim copy: no annotate_add", #started, before_start)
 eq("vim copy: no clipboard_read", read_calls, before_read)
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "V" }, { text = "vim selection" })
+settle()
 eq("vim selection: annotate_add", #started, before_start + 1)
 eq("vim selection quote", started[#started].argv[6], "quote=vim selection")
 reset()
@@ -653,7 +700,7 @@ handlers["block_closed"]({ session_id = "s1" }, { block_id = "b1" })
 eq("watcher: block_closed drops that pane's notes", quotes(state().notes), "w2")
 handlers["block_closed"]({ session_id = "s1" }, { block_id = "b1" })
 eq("watcher: a second close changes nothing", quotes(state().notes), "w2")
-rex.on, rex.every, rex.exec.start, rex.block.call = real_on, real_every, real_start, real_block_call
+rex.on, rex.every, rex.after, rex.exec.start, rex.block.call = real_on, real_every, real_after, real_start, real_block_call
 os.remove(STATE .. "/w.pid")
 
 -- Last: in Rex's Lua, an error caught by pcall detaches every open upvalue
@@ -662,6 +709,13 @@ os.remove(STATE .. "/w.pid")
 -- The tally counts out, a table, for the same reason: a caught error
 -- earlier on (the bracketed-paste refusal) would leave a counter stale.
 if M.claude_pane(pane("raise")) ~= true then out[#out + 1] = "FAIL claude: process raises" end
+-- setup refuses a debounce that isn't a number of seconds
+for _, bad in ipairs({ -1, "0.3", 0 / 0, math.huge }) do
+  if pcall(M.setup, { watch = false, debounce = bad }) then
+    out[#out + 1] = "FAIL setup accepts debounce " .. tostring(bad)
+  end
+end
+if not pcall(M.setup, { watch = false, debounce = 0 }) then out[#out + 1] = "FAIL setup refuses debounce 0" end
 reset()
 local failed = #out
 out[#out + 1] = failed == 0 and "all passed" or (failed .. " failed")

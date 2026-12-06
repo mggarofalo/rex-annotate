@@ -5,6 +5,7 @@
 --     keys = { add = "alt+a", undo = "alt+z" }, -- false leaves a key unbound
 --     verdicts = { { label = "yes, do it", note = "yes" }, "looks good" },
 --     watch = false,                           -- no modal on selection
+--     debounce = 0.3,                          -- seconds a selection must settle
 --   }
 --
 -- Select text in any pane (a program's own copy counts only in Claude Code)
@@ -44,6 +45,9 @@ M.defaults = {
     { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
   },
   watch = true, -- ask on every selection, from the moment the config loads
+  -- seconds a selection must stay unchanged before it asks: a double or
+  -- triple click copies the word first, then the line
+  debounce = 0.3,
 }
 
 -- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
@@ -121,7 +125,7 @@ local MODULE = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
 local MARK = "rex-annotate watcher" -- in the script text, so ps shows it
 local WATCHER = [==[
 -- rex-annotate watcher
-local PIDFILE, REX, MODULE = %q, %q, %q
+local PIDFILE, REX, MODULE, DEBOUNCE = %q, %q, %q, %s
 local T = "com.superlogical.terminal"
 local A = dofile(MODULE)
 local me = rex.exec({ "sh", "-c", "echo $PPID" }).stdout:gsub("%%s", "")
@@ -143,13 +147,27 @@ end)
 -- mouse themselves (Claude Code, vim, …) copy with OSC 52: clipboard_written.
 -- Claude Code copies on release unless auto-copy is off in its /config.
 -- The text is read here, at once: a large copy is kept only a minute or so.
+-- Only a selection that stays the latest for DEBOUNCE seconds asks: a
+-- triple click copies the word, then the line, and only the line should ask.
 -- annotate_add then runs without waiting, so a newer selection kills the
 -- one still asking, which closes its prompt (Rex ends a prompt whose action
 -- stopped waiting); a note it already saved stays saved.
 -- It starts detached: Rex kills a handler's undetached child when the
 -- handler returns, before annotate_add can open its prompt. A detached
 -- handle still answers running() and kill().
-local prev, prev_at, open = nil, 0, nil
+local prev, prev_at, open, pending = nil, 0, nil, nil
+local function ask(session_id, block_id, text)
+  if owner() ~= me then return end
+  if open and open:running() then open:kill() end
+  -- runs on this machine; -s lets the action reach the pane's session
+  local argv = { REX, "do" }
+  if session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = session_id end
+  for _, a in ipairs({ "annotate_add", "quote=" .. text,
+    "session_id=" .. tostring(session_id or ""), "block_id=" .. tostring(block_id or "") }) do
+    argv[#argv + 1] = a
+  end
+  open = rex.exec.start(argv, { detach = true })
+end
 -- only: when set, a check on the source pane, run before the text is read
 local function on_copy(method, only)
   return function(ctx, ev)
@@ -161,18 +179,16 @@ local function on_copy(method, only)
       text = r and r.data
     end
     if not (text and text:match("%%S")) then return end
-    -- some programs copy the same text twice in a row
+    -- some programs copy the same text twice in a row, sometimes further
+    -- apart than DEBOUNCE
     if text == prev and os.time() - prev_at <= 1 then return end
     prev, prev_at = text, os.time()
-    if open and open:running() then open:kill() end
-    -- runs on this machine; -s lets the action reach the pane's session
-    local argv = { REX, "do" }
-    if ctx.session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = ctx.session_id end
-    for _, a in ipairs({ "annotate_add", "quote=" .. text,
-      "session_id=" .. tostring(ctx.session_id or ""), "block_id=" .. tostring(ctx.block_id or "") }) do
-      argv[#argv + 1] = a
-    end
-    open = rex.exec.start(argv, { detach = true })
+    if pending then pending:cancel() end
+    local session_id, block_id = ctx.session_id, ctx.block_id
+    pending = rex.after(DEBOUNCE, function()
+      pending = nil
+      ask(session_id, block_id, text)
+    end)
   end
 end
 -- Rex's own selection asks in every pane, shells too. A program's copy asks
@@ -437,6 +453,11 @@ function M.setup(opts)
     if opts.keys and opts.keys[name] ~= nil then keys[name] = opts.keys[name] end
   end
   local rows = verdict_rows(opts.verdicts or M.defaults.verdicts)
+  local debounce = opts.debounce
+  if debounce == nil then debounce = M.defaults.debounce end
+  if type(debounce) ~= "number" or not (debounce >= 0 and debounce < math.huge) then
+    error("annotate: debounce must be a number of seconds, 0 or more", 2)
+  end
   local SKIP, EDIT, PASTE, REVIEW, TAKE_BACK = "skip", "edit", "paste", "review", "take_back"
   local by_id = {}
   for _, r in ipairs(rows) do by_id[r.id] = r end
@@ -812,7 +833,7 @@ function M.setup(opts)
     local bin = rex_bin(opts.rex)
     local argv = { bin }
     if server then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
-    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(PIDFILE, bin, MODULE) }) do
+    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(PIDFILE, bin, MODULE, tostring(debounce)) }) do
       argv[#argv + 1] = a
     end
     rex.exec({ "mkdir", "-p", DIR })
