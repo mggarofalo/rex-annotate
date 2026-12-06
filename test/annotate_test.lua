@@ -4,10 +4,9 @@
 local STATE = assert(os.getenv("XDG_STATE_HOME"), "set XDG_STATE_HOME to a scratch folder")
 assert(not STATE:find("/.local/state", 1, true), "use a scratch XDG_STATE_HOME, not the real one")
 
-local fails, out = 0, {}
+local out = {}
 local function eq(name, got, want)
   if got == want then return end
-  fails = fails + 1
   out[#out + 1] = ("FAIL %s\n  got:  %s\n  want: %s"):format(name, tostring(got), tostring(want))
 end
 
@@ -17,6 +16,7 @@ local NIL = {}
 local function answer()
   local a = table.remove(answers, 1)
   if a == NIL then return nil end
+  if type(a) == "function" then return a() end -- e.g. another writer acts meanwhile
   return a
 end
 rex.ui.pick = function(t) asked[#asked + 1] = t; return answer() end
@@ -93,6 +93,17 @@ local function from(block, name, args, session)
   return invoke(name, args, { session_id = session or "s1", block_id = block })
 end
 local function last_note() local n = state().notes; return n[#n] end
+-- a prompt's row ids, and its note rows (ids n1, n2, …)
+local function ids(p)
+  local t = {}
+  for i, it in ipairs(p.items) do t[i] = it.id end
+  return table.concat(t, "|")
+end
+local function note_rows(p)
+  local c = 0
+  for _, it in ipairs(p.items) do if it.id:match("^n%d+$") then c = c + 1 end end
+  return c
+end
 local function quotes(list)
   local q = {}
   for i, it in ipairs(list) do q[i] = it.quote end
@@ -106,6 +117,51 @@ eq("table ok", M.garbled("│ a │\n├──┤"), false)
 eq("join dash", M.join("no", " revert that "), "no — revert that")
 eq("join colon", M.join("change this:", "drop it"), "change this: drop it")
 eq("join empty", M.join("yes", ""), "yes")
+
+-- split: join's inverse, longest verdict first
+local V = M.defaults.verdicts
+local function split(note, verdicts)
+  local v, text = M.split(note, verdicts or V)
+  return (v and (type(v) == "string" and v or v.note) or "-") .. "|" .. text
+end
+eq("split yes", split("yes"), "yes|")
+eq("split no — text", split("no — revert that"), "no|revert that")
+eq("split colon", split("change this: drop x"), "change this:|drop x")
+eq("split colon alone", split("context:"), "context:|")
+eq("split free note", split("looks wrong to me"), "-|looks wrong to me")
+eq("split no separator is free", split("nope"), "-|nope")
+eq("split longest wins", split("fix — now — it", { "fix", "fix — now" }), "fix — now|it")
+eq("split longest wins, colon", split("change: later: x", { "change: later:", "change:" }), "change: later:|x")
+
+-- claude_pane: the source pane's foreground program is Claude Code
+local function pane(process, status)
+  return function(_, method)
+    if method == "process" then
+      if process == "error" then return nil, "no such block" end
+      if process == "raise" then error("no such block") end
+      return process
+    end
+    if method == "program_status" then
+      if status == "error" then return nil, "failed" end
+      return status or { records = {} }
+    end
+  end
+end
+local function fg(argv0, path, pid) return { foreground = { argv0 = argv0, invoked_path = path, pid = pid or 10, name = "x" } } end
+local cc = function(pid, extra)
+  local r = { effective_app = "claude-code", owner = { pid = pid, name = "x" } }
+  for k, v in pairs(extra or {}) do r[k] = v end
+  return { records = { r } }
+end
+eq("claude: argv0", M.claude_pane(pane(fg("claude", "/bin/sh")), "S", "B"), true)
+eq("claude: invoked_path", M.claude_pane(pane(fg("node", "/x/claude")), "S", "B"), true)
+eq("claude: status owned by the foreground", M.claude_pane(pane(fg("node", "/usr/bin/node", 10), cc(10))), true)
+eq("claude: status left by another pid", M.claude_pane(pane(fg("zsh", "/bin/zsh", 11), cc(10))), false)
+eq("claude: a child record doesn't count", M.claude_pane(pane(fg("node", "/usr/bin/node", 10), cc(10, { id = "task" }))), false)
+eq("claude: vim", M.claude_pane(pane(fg("vim", "/usr/bin/vim"))), false)
+eq("claude: process fails", M.claude_pane(pane("error")), true)
+eq("claude: no foreground", M.claude_pane(pane({})), true)
+eq("claude: status unknown", M.claude_pane(pane(fg("vim", "/usr/bin/vim"), "error")), true)
 
 -- typed text is a note as typed, never read as a type
 reset()
@@ -250,16 +306,16 @@ eq("restore after hub paste", quotes(state().notes), "p2,p1")
 -- review from the hub comes back to the hub, and lists this pane only
 reset()
 note("other", "b2")
-add("r1", "b1", "v1", ""); add("r2", "b1", "v1", "", "review", { "1" })
-eq("hub review lists this pane", #asked[4].items, 2)
-eq("hub review dropped", quotes(state().notes), "other,r1")
-eq("hub again after review", asked[5].title, "Saved: yes · 1 noted")
-eq("hub: no take back once dropped", asked[5].items[#asked[5].items].id, "paste")
--- dropping everything of this pane, this note too, leaves no next step
+add("r1", "b1", "v1", ""); add("r2", "b1", "v1", "", "review", "n2", "delete", "close")
+eq("hub review lists this pane", note_rows(asked[4]), 2)
+eq("hub review deleted", quotes(state().notes), "other,r1")
+eq("hub again after review", asked[7].title, "Saved: yes · 1 noted")
+eq("hub: no take back once deleted", asked[7].items[#asked[7].items].id, "paste")
+-- clearing everything of this pane, this note too, leaves no next step
 reset()
 note("stays", "b2")
-add("r3", "b1", "v1", "", "review", {})
-eq("hub closes when nothing is left", #asked, 4)
+add("r3", "b1", "v1", "", "review", "clear", NIL)
+eq("hub closes when nothing is left", #asked, 5)
 eq("other pane untouched", quotes(state().notes), "stays")
 -- take back from the hub, then answer again
 reset()
@@ -319,19 +375,19 @@ eq("from: into the target", pasted[1] and pasted[1].p.block_id, "b9")
 eq("from: b2's notes", quotes(state().last), "d")
 invoke("annotate_undo", {})
 -- review: one pane
-answers, asked = { { "1", "3" } }, {}
+answers, asked = { "n2", "delete", "close" }, {}
 from("b1", "annotate_review")
-eq("review lists b1 only", #asked[1].items, 3)
+eq("review lists b1 only", note_rows(asked[1]), 3)
 eq("review kept", quotes(state().notes), "d,a,c")
-eq("review dropped -> last", quotes(state().last), "b")
+eq("review deleted -> last", quotes(state().last), "b")
 answers = { NIL }
 from("b1", "annotate_review")
 eq("review escape changes nothing", quotes(state().notes), "d,a,c")
-answers = { { "1", "2" } }
+answers = { "close" }
 from("b1", "annotate_review")
-eq("review dropping nothing keeps last", quotes(state().last), "b")
+eq("review header row keeps last", quotes(state().last), "b")
 invoke("annotate_undo", {})
-eq("restore drop", quotes(state().notes), "b,d,a,c")
+eq("restore delete", quotes(state().notes), "b,d,a,c")
 -- restore after a re-note keeps the newer note
 from("b1", "annotate_paste")
 note("a", "b1", "no — newer")
@@ -351,13 +407,138 @@ copied = {}
 eq("copy with none here", from("b9", "annotate_copy"), nil)
 eq("copy with none here copies nothing", #copied, 0)
 
+-- the review hub: rows, in order
+eq("review renamed", actions.annotate_review.title, "Annotate: Review Notes")
+reset()
+note("x1", "b1"); from("b1", "annotate_paste")    -- the last paste took one note
+note("h1", "b1", "no — revert that"); note("h2", "b1")
+answers, asked, pasted, copied = { NIL }, {}, {}, {}
+from("b1", "annotate_review")
+local rv = asked[1]
+eq("review title", rv.title, "Review · 2 notes")
+eq("review row ids", ids(rv), "close|paste|copy|restore|clear|n1|n2")
+eq("review row titles", rv.items[1].title .. "|" .. rv.items[2].title .. "|" .. rv.items[3].title .. "|"
+  .. rv.items[4].title .. "|" .. rv.items[5].title,
+  "“agent pane”|paste 2 notes into “agent pane”|copy 2 notes|restore 1 note|clear 2 notes")
+eq("review header subtitle", rv.items[1].subtitle, "close · or pick below")
+eq("review note row", rv.items[6].title .. "|" .. rv.items[6].subtitle, "no — revert that|h1")
+-- stray Enter: the header closes review, nothing changes
+answers, asked = { "close" }, {}
+from("b1", "annotate_review")
+eq("stray Enter closes review", #asked, 1)
+eq("stray Enter: nothing pasted or copied", #pasted + #copied, 0)
+eq("stray Enter: notes kept", quotes(state().notes), "h1,h2")
+eq("stray Enter: slot kept", quotes(state().last), "x1")
+-- the note menu
+answers, asked = { "n1", NIL, "close" }, {}
+from("b1", "annotate_review")
+eq("note menu title", asked[2].title, "no — revert that")
+eq("note menu rows", ids(asked[2]) .. "|" .. asked[2].items[1].title .. "|" .. asked[2].items[2].title .. "|" .. asked[2].items[3].title,
+  "edit|type|delete|edit the note|change type|delete")
+eq("note menu escape -> review", asked[3].title, "Review · 2 notes")
+eq("note menu escape: unchanged", state().notes[1].note, "no — revert that")
+-- edit
+answers, asked = { "n1", "edit", "  no — keep the old flag ", "close" }, {}
+from("b1", "annotate_review")
+eq("edit field holds the note", asked[3].value, "no — revert that")
+eq("edit saved in place", state().notes[1].note .. "|" .. state().notes[1].quote, "no — keep the old flag|h1")
+eq("edit keeps pane", state().notes[1].block_id, "b1")
+eq("edit -> review again", asked[4].title, "Review · 2 notes")
+eq("edit leaves the slot", quotes(state().last), "x1")
+answers, asked = { "n1", "edit", "", NIL, "close" }, {}
+from("b1", "annotate_review")
+eq("empty edit -> note menu", ids(asked[4]), "edit|type|delete")
+eq("empty edit changes nothing", state().notes[1].note, "no — keep the old flag")
+answers, asked = { "n1", "edit", NIL, NIL, "close" }, {}
+from("b1", "annotate_review")
+eq("escape edit -> note menu", ids(asked[4]), "edit|type|delete")
+-- change type
+reset()
+note("t1", "b1", "no — revert that"); note("t2", "b1", "yes"); note("t3", "b1", "looks wrong to me")
+from("b9", "annotate_paste", { from = "b2" }) -- nothing; the slot stays empty
+answers, asked = { "n1", "type", "v4", function() return asked[#asked].value end, "close" }, {}
+from("b1", "annotate_review")
+eq("change type list", ids(asked[3]), "v1|v2|v3|v4|v5")
+eq("change type field holds the text", asked[4].value, "revert that")
+eq("no -> change this", state().notes[1].note, "change this: revert that")
+eq("change type keeps quote and place", state().notes[1].quote, "t1")
+eq("change type -> review", asked[5].title, "Review · 3 notes")
+eq("change type leaves the slot", #state().last, 0)
+answers, asked = { "n2", "type", "v5", function() return asked[#asked].value end, NIL, NIL, "close" }, {}
+from("b1", "annotate_review")
+eq("required: field opens empty", asked[4].value, "")
+eq("required: type list again", ids(asked[5]), "v1|v2|v3|v4|v5")
+eq("required: escape -> note menu", ids(asked[6]), "edit|type|delete")
+eq("required: nothing saved", state().notes[2].note, "yes")
+answers, asked = { "n3", "type", "v2", function() return asked[#asked].value end, "close" }, {}
+from("b1", "annotate_review")
+eq("free note: field holds all of it", asked[4].value, "looks wrong to me")
+eq("free note -> explain", state().notes[3].note, "explain this to me — looks wrong to me")
+answers, asked = { "n1", "type", NIL, NIL, "close" }, {}
+from("b1", "annotate_review")
+eq("type list escape -> note menu", ids(asked[4]), "edit|type|delete")
+-- another writer changes the note while it is open: no edit
+answers, asked = { "n2", "edit", function() note("t2", "b1", "no — other writer"); return "mine" end, "close" }, {}
+from("b1", "annotate_review")
+eq("changed meanwhile: the other writer's note stays", state().notes[2].note, "no — other writer")
+-- deletes in one visit: one batch
+reset()
+note("d1", "b1"); note("d2", "b1"); note("d3", "b1")
+from("b2", "annotate_paste", { from = "b1" }) -- slot: an older batch
+invoke("annotate_undo", {})
+note("old", "b2"); from("b2", "annotate_paste")
+answers, asked = { "n1", "delete", "n1", "delete", "close" }, {}
+from("b1", "annotate_review")
+eq("deleted two", quotes(state().notes), "d3")
+eq("one batch replaces the older slot", quotes(state().last), "d1,d2")
+eq("review after delete", note_rows(asked[3]), 2)
+invoke("annotate_undo", {})
+eq("restore brings both back", quotes(state().notes), "d1,d2,d3")
+-- clear, then restore from the row
+answers, asked = { "clear", "restore", "close" }, {}
+from("b1", "annotate_review")
+eq("clear -> restore row", asked[2].items[2].title, "restore 3 notes")
+eq("clear: header and restore only", ids(asked[2]), "close|restore")
+eq("restore row: back", quotes(state().notes), "d1,d2,d3")
+eq("restore row -> review with them", note_rows(asked[3]), 3)
+answers, asked = { "clear", NIL }, {}
+from("b1", "annotate_review")
+eq("clear empties the pane", #state().notes, 0)
+eq("clear fills the slot", quotes(state().last), "d1,d2,d3")
+invoke("annotate_undo", {})
+-- paste and copy from review end it
+answers, asked, pasted = { "paste" }, {}, {}
+from("b1", "annotate_review")
+eq("paste from review", #pasted .. "|" .. #state().notes, "1|0")
+eq("paste closes review", #asked, 1)
+invoke("annotate_undo", {})
+answers, asked, copied = { "copy" }, {}, {}
+from("b1", "annotate_review")
+eq("copy from review", #copied .. "|" .. #asked, "1|1")
+invoke("annotate_undo", {})
+-- after-save: Enter, Enter pastes nothing, and review returns to the hub
+reset()
+pasted = {}
+add("s1", "b1", "v1", "", "review", "close", NIL)
+eq("after-save Enter twice: nothing pasted", #pasted, 0)
+eq("after-save Enter twice: review then hub", asked[4].title .. "|" .. asked[5].title, "Review · 1 note|Saved: yes · 1 noted")
+-- paste from review ends the after-save prompt too
+add("s2", "b1", "v1", "", "review", "paste")
+eq("after-save review paste", #pasted, 1)
+eq("after-save not reopened", #asked, 4)
+add("s3", "b1", "v1", "", "review", "copy")
+eq("after-save review copy: not reopened", #asked, 4)
+
 -- notes with no pane: review and copy reach them, paste and counts don't
 reset()
 note("mine", "b1")
 invoke("annotate_add", { quote = "loose", note = "yes" })
 answers, asked = { NIL }, {}
 from("b1", "annotate_review")
-eq("review lists notes with no pane", #asked[1].items, 2)
+eq("review lists notes with no pane", note_rows(asked[1]), 2)
+eq("review: copy and clear count the loose note, paste doesn't",
+  asked[1].items[2].title .. "|" .. asked[1].items[3].title .. "|" .. asked[1].items[4].title,
+  "paste 1 note into “agent pane”|copy 2 notes|clear 2 notes")
 pasted = {}
 from("b1", "annotate_paste")
 eq("paste leaves notes with no pane", quotes(state().notes), "loose")
@@ -441,6 +622,8 @@ local read_calls = 0
 local real_block_call = rex.block.call
 rex.block.call = function(t, method, p)
   if method == "clipboard_read" then read_calls = read_calls + 1; return { data = "big copy" } end
+  if p.block_id == "V" and method == "process" then return { foreground = { argv0 = "vim", invoked_path = "/usr/bin/vim", pid = 5, name = "vim" } } end
+  if p.block_id == "V" and method == "program_status" then return { records = {} } end
   return real_block_call(t, method, p)
 end
 assert((loadstring or load)(w))()
@@ -454,6 +637,14 @@ eq("newer selection opens one for the new quote", started[2] and started[2].argv
 started[2].alive = false
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "third" })
 eq("nothing to kill when the last one ended", killed, 1)
+-- a program's copy in a vim pane asks nothing and reads nothing; Rex's selection there does ask
+local before_start, before_read = #started, read_calls
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { id = "c9" })
+eq("vim copy: no annotate_add", #started, before_start)
+eq("vim copy: no clipboard_read", read_calls, before_read)
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "V" }, { text = "vim selection" })
+eq("vim selection: annotate_add", #started, before_start + 1)
+eq("vim selection quote", started[#started].argv[6], "quote=vim selection")
 reset()
 note("w1", "b1"); note("w2", "b2")
 handlers["block_closed"]({ session_id = "s1" }, { block_id = "b1" })
@@ -463,6 +654,13 @@ eq("watcher: a second close changes nothing", quotes(state().notes), "w2")
 rex.on, rex.every, rex.exec.start, rex.block.call = real_on, real_every, real_start, real_block_call
 os.remove(STATE .. "/w.pid")
 
+-- Last: in Rex's Lua, an error caught by pcall detaches every open upvalue
+-- on the stack, so after it this chunk no longer sees what closures (eq,
+-- the stubs) write. Record this one by hand.
+-- The tally counts out, a table, for the same reason: a caught error
+-- earlier on (the bracketed-paste refusal) would leave a counter stale.
+if M.claude_pane(pane("raise")) ~= true then out[#out + 1] = "FAIL claude: process raises" end
 reset()
-out[#out + 1] = fails == 0 and "all passed" or (fails .. " failed")
+local failed = #out
+out[#out + 1] = failed == 0 and "all passed" or (failed .. " failed")
 return table.concat(out, "\n")
