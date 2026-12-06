@@ -7,7 +7,8 @@
 --     watch = false,                           -- no modal on selection
 --   }
 --
--- Select text in any pane and a prompt asks for a response: yes, explain,
+-- Select text in any pane (a program's own copy counts only in Claude Code)
+-- and a prompt asks for a response: yes, explain,
 -- no, change this, context. Its first row is the quote itself, which saves
 -- nothing, so a stray Enter can't. Each response opens a field for more
 -- words (Enter alone saves the bare response, except where the response
@@ -16,8 +17,10 @@
 -- it, or take the save back; Escape keeps annotating. Notes belong to the
 -- pane they came from: the paste key pastes the focused pane's notes into
 -- it, and Copy Notes puts them on the clipboard. Either one takes them off
--- the list, and Restore Notes brings them back. Closing a pane drops its
--- notes. With watch off, copy the text and press the add key.
+-- the list, and Restore Notes brings them back. Review lists a pane's notes
+-- to paste, copy, restore or clear them, or to edit, retype or delete one.
+-- Closing a pane drops its notes. With watch off, copy the text and press
+-- the add key.
 
 local M = {}
 
@@ -27,8 +30,8 @@ M.defaults = {
     add = "cmd+shift+a",        -- annotate the copied text
     paste = "cmd+shift+enter",  -- paste the focused pane's notes into it
     copy = false,               -- copy the focused pane's notes to the clipboard
-    review = "cmd+shift+r",     -- review / drop the focused pane's notes
-    undo = false,               -- restore what the last paste, copy or drop took
+    review = "cmd+shift+r",     -- review the focused pane's notes: paste, copy, edit, delete
+    undo = false,               -- restore what the last paste, copy, clear or delete took
   },
   -- label: the row's words (default: note). placeholder: the hint in the
   -- field that picking the row opens for more words. required: Enter on an
@@ -144,9 +147,11 @@ end)
 -- one still asking, which closes its prompt (Rex ends a prompt whose action
 -- stopped waiting); a note it already saved stays saved.
 local prev, prev_at, open = nil, 0, nil
-local function on_copy(method)
+-- only: when set, a check on the source pane, run before the text is read
+local function on_copy(method, only)
   return function(ctx, ev)
     if owner() ~= me then return end
+    if only and not only(rex.block.call, ctx.session_id, ctx.block_id) then return end
     local text = ev.text
     if not text and ev.id then -- large copies come in two steps
       local r = rex.block.call(T, method, { session_id = ctx.session_id, block_id = ctx.block_id, id = ev.id, max_bytes = 983040 })
@@ -167,8 +172,10 @@ local function on_copy(method)
     open = rex.exec.start(argv)
   end
 end
+-- Rex's own selection asks in every pane, shells too. A program's copy asks
+-- only from Claude Code: a vim yank or a TUI's copy button is not a note.
 rex.on("terminal.selection_copied", on_copy("blob_read"))
-rex.on("terminal.clipboard_written", on_copy("clipboard_read"))
+rex.on("terminal.clipboard_written", on_copy("clipboard_read", A.claude_pane))
 -- A closed pane's notes go at once. One close can be reported twice, and a
 -- closed window, floating layer or session reports each of its panes.
 rex.on("block_closed", function(_, ev)
@@ -242,12 +249,57 @@ function M.garbled(s)
   return true
 end
 
+-- Whether the pane's foreground program is Claude Code: its argv0 or the
+-- path it was started by is `claude`, or a root Program Status record says
+-- `claude-code` and was reported by that same process (a record left by a
+-- Claude that has exited doesn't count). When Rex can't say what the pane
+-- runs, it counts as Claude: a stray prompt costs an Escape, a missed one
+-- loses a selection. call: rex.block.call.
+function M.claude_pane(call, session_id, block_id)
+  local p = { session_id = session_id, block_id = block_id }
+  local ok, r = pcall(call, TERMINAL, "process", p)
+  local fg = ok and type(r) == "table" and r.foreground
+  if type(fg) ~= "table" then return true end
+  local function base(s) return type(s) == "string" and s:match("([^/]+)$") or nil end
+  if base(fg.argv0) == "claude" or base(fg.invoked_path) == "claude" then return true end
+  local ok2, st = pcall(call, TERMINAL, "program_status", p)
+  if not (ok2 and type(st) == "table" and type(st.records) == "table") then return true end
+  for _, rec in ipairs(st.records) do
+    local o = rec.owner
+    if rec.id == nil and rec.effective_app == "claude-code" and type(o) == "table" and o.pid == fg.pid
+      and (o.name == nil or fg.name == nil or o.name == fg.name) then
+      return true
+    end
+  end
+  return false
+end
+
 -- A type's note plus what the person added: "no — revert that", and after a
 -- note that ends in a colon, "change this: drop it".
 function M.join(note, text)
   text = trim(text or "")
   if text == "" then return note end
   return note .. (note:match(":$") and " " or " — ") .. text
+end
+
+-- join's inverse: the verdict a note starts with (an entry of verdicts, as
+-- given) and the added text. The longest matching note wins, so a verdict
+-- isn't mistaken for a shorter one that is its prefix. A note no verdict
+-- starts is a free note: no verdict, all of it added text.
+function M.split(note, verdicts)
+  local best, best_len, rest = nil, -1, note
+  for _, v in ipairs(verdicts) do
+    local vn = type(v) == "string" and v or v.note
+    if type(vn) == "string" and #vn > best_len then
+      local head = vn .. (vn:match(":$") and " " or " — ")
+      if note == vn then
+        best, best_len, rest = v, #vn, ""
+      elseif note:sub(1, #head) == head then
+        best, best_len, rest = v, #vn, trim(note:sub(#head + 1))
+      end
+    end
+  end
+  return best, rest
 end
 
 -- Adds a note; one on the same quote from the same block replaces the
@@ -416,33 +468,21 @@ function M.setup(opts)
     return #mine
   end
 
-  -- One pane's notes (and notes with no pane), all ticked; untick to drop.
-  -- Returns kept, dropped; nil when cancelled or empty.
-  local function review(ctx, block_id)
+  -- Copies one pane's notes (and notes with no pane) to the clipboard and
+  -- takes them off the list. Returns how many it copied.
+  local function copy_notes(ctx, block_id)
     local s = sweep(ctx)
-    local mine = of_pane(s.notes, block_id, true)
-    if #mine == 0 then return end
-    local list = {}
-    for i, it in ipairs(mine) do
-      list[i] = { id = tostring(i), title = short(it.note), subtitle = short(it.quote), selected = true }
+    local mine, rest = of_pane(s.notes, block_id, true)
+    if #mine == 0 then return 0 end
+    if not first_ok(WRITERS, { stdin = M.format(mine) }) then
+      error("annotate: no clipboard tool found")
     end
-    local keep = rex.ui.pick{ title = "Keep these annotations", items = list, multiple = true, confirm = "Keep" }
-    if keep == nil then return end
-    local is_kept, dropped = {}, {}
-    for _, id in ipairs(keep) do is_kept[mine[tonumber(id)]] = true end
-    for _, it in ipairs(mine) do
-      if not is_kept[it] then dropped[#dropped + 1] = it; is_kept[it] = false end
-    end
-    local notes = {}
-    for _, it in ipairs(s.notes) do
-      if is_kept[it] ~= false then notes[#notes + 1] = it end
-    end
-    save({ notes = notes, last = #dropped > 0 and dropped or s.last })
-    return #mine - #dropped, #dropped
+    take(mine, rest)
+    return #mine
   end
 
-  -- Brings back what the last paste, copy or drop took. Returns the count
-  -- and how many came back; nil when there was nothing.
+  -- Brings back what the last paste, copy, clear or deletes took. Returns
+  -- the count and how many came back; nil when there was nothing.
   local function restore(ctx)
     local s = sweep(ctx)
     if #s.last == 0 then return end
@@ -462,6 +502,128 @@ function M.setup(opts)
         if old then s.notes[i] = old else table.remove(s.notes, i) end
         save(s)
         return
+      end
+    end
+  end
+
+  -- Puts fn's result in place of note `it` where it stands now: a table
+  -- replaces it, nil removes it. Returns the note as it was, or nil when
+  -- another writer changed or removed it since it was listed.
+  local function change(it, fn)
+    local s = load()
+    for i, n in ipairs(s.notes) do
+      if same(n, it) and n.note == it.note then
+        local new = fn(n)
+        if new then s.notes[i] = new else table.remove(s.notes, i) end
+        save(s)
+        return n
+      end
+    end
+  end
+
+  local function with_note(it, text)
+    return { quote = it.quote, note = text, session_id = it.session_id, block_id = it.block_id, at = it.at }
+  end
+
+  -- Change type: the response types, then the chosen type's field holding
+  -- the note's added text. Escape in the list goes back to the note menu,
+  -- Escape in the field (or Enter on an empty field the type needs text in)
+  -- back to the list. Returns the new note text, or nil.
+  local function retype(it)
+    local _, text = M.split(it.note, rows)
+    while true do
+      local items = {}
+      for _, r in ipairs(rows) do items[#items + 1] = { id = r.id, title = r.label, subtitle = r.placeholder } end
+      local id = rex.ui.pick{ title = "Change type · " .. clip(it.note, 60), items = items }
+      local r = by_id[id]
+      if not r then return nil end
+      local more = rex.ui.input{ title = r.label .. " — “" .. clip(it.quote, 40) .. "”", value = text,
+        placeholder = r.placeholder or "more words (optional)", confirm = "Save" }
+      if more ~= nil and not (r.required and trim(more) == "") then return M.join(r.note, more) end
+    end
+  end
+
+  -- A note picked in review: edit it, change its type or delete it.
+  -- deleted: this visit's deletes, which form one restorable batch. Escape
+  -- goes back to the list, and so does every change.
+  local function note_menu(it, deleted)
+    while true do
+      local picked = rex.ui.pick{ title = clip(it.note, 80), items = {
+        { id = "edit", icon = "document", title = "edit the note", subtitle = "rewrite it, keeping its quote and place" },
+        { id = "type", title = "change type", subtitle = "pick another response, keep the added words" },
+        { id = "delete", title = "delete", subtitle = "Annotate: Restore Notes brings it back" },
+      } }
+      if picked == "edit" then
+        local text = rex.ui.input{ title = "Edit the note", value = it.note, confirm = "Save" }
+        if text and trim(text) ~= "" then change(it, function(n) return with_note(n, trim(text)) end); return end
+      elseif picked == "type" then
+        local text = retype(it)
+        if text then change(it, function(n) return with_note(n, text) end); return end
+      elseif picked == "delete" then
+        local gone = change(it, function() return nil end)
+        if gone then
+          deleted[#deleted + 1] = gone
+          local s = load()
+          save({ notes = s.notes, last = deleted })
+        end
+        return
+      else
+        return -- Escape
+      end
+    end
+  end
+
+  -- One pane's notes (and notes with no pane), as a single-choice list. A
+  -- header row first, which closes review: the palette highlights the first
+  -- row, so a stray Enter lands there and pastes nothing. Then paste, copy,
+  -- restore and clear, then one row per note. Every row but paste and copy
+  -- opens the list again. Returns "done" after a paste or a copy; nil when
+  -- closed (header, Escape) or when there is nothing to show.
+  -- target: the pane, { session_id, block_id }.
+  local function review(ctx, target)
+    local deleted = {} -- this visit's deletes: one restorable batch
+    while true do
+      local s = sweep(ctx)
+      local mine, rest = of_pane(s.notes, target.block_id, true)
+      if #mine == 0 and #s.last == 0 then return end
+      local n = #of_pane(s.notes, target.block_id)
+      local name = pane_name(ctx, target)
+      local items = { { id = "close", title = name and ("“" .. name .. "”") or "this pane",
+        subtitle = "close · or pick below" } }
+      if n > 0 and target.block_id then
+        items[#items + 1] = { id = "paste", icon = "terminal",
+          title = "paste " .. count_notes(n) .. " into " .. (name and ("“" .. name .. "”") or "this pane"),
+          subtitle = "after a blank line, not sent" }
+      end
+      if #mine > 0 then
+        items[#items + 1] = { id = "copy", icon = "document", title = "copy " .. count_notes(#mine),
+          subtitle = "to the clipboard" }
+      end
+      if #s.last > 0 then
+        items[#items + 1] = { id = "restore", icon = "clock", title = "restore " .. count_notes(#s.last),
+          subtitle = "what the last paste, copy, clear or delete took" }
+      end
+      if #mine > 0 then
+        items[#items + 1] = { id = "clear", title = "clear " .. count_notes(#mine),
+          subtitle = "Annotate: Restore Notes brings them back" }
+      end
+      for i, it in ipairs(mine) do
+        items[#items + 1] = { id = "n" .. i, title = short(it.note), subtitle = short(it.quote) }
+      end
+      local picked = rex.ui.pick{ title = "Review · " .. count_notes(#mine), items = items }
+      local i = type(picked) == "string" and tonumber(picked:match("^n(%d+)$") or "")
+      if picked == "paste" then paste_into(ctx, target); return "done" end
+      if picked == "copy" then copy_notes(ctx, target.block_id); return "done" end
+      if picked == "restore" then
+        restore(ctx)
+        deleted = {}
+      elseif picked == "clear" then
+        take(mine, rest)
+        deleted = mine
+      elseif i and mine[i] then
+        note_menu(mine[i], deleted)
+      else
+        return -- the header row, Escape, or no app
       end
     end
   end
@@ -536,7 +698,7 @@ function M.setup(opts)
       local items = {}
       if r > 0 then
         items[#items + 1] = { id = REVIEW, icon = "document", title = "review " .. count_notes(r),
-          subtitle = "untick to drop · then back here" }
+          subtitle = "paste, copy, edit or delete · then back here" }
       end
       if n > 0 and target.block_id then
         local name = pane_name(ctx, target)
@@ -556,7 +718,7 @@ function M.setup(opts)
       if picked == PASTE then paste_into(ctx, target); return end
       if picked == TAKE_BACK then unsave(it, old); return "again" end
       if picked ~= REVIEW then return end -- Escape, or no app
-      review(ctx, target.block_id)
+      if review(ctx, target) == "done" then return end
     end
   end
 
@@ -614,25 +776,18 @@ function M.setup(opts)
     description = "Copies the notes taken from this pane to the clipboard.",
     category = "Annotate",
     run = function(ctx)
-      local s = sweep(ctx)
-      local mine, rest = of_pane(s.notes, ctx.block_id, true)
-      if #mine == 0 then return end
-      if not first_ok(WRITERS, { stdin = M.format(mine) }) then
-        error("annotate: no clipboard tool found")
-      end
-      take(mine, rest)
-      return { count = #mine }
+      local n = copy_notes(ctx, ctx.block_id)
+      if n > 0 then return { count = n } end
     end,
   }
 
   rex.action{
     name = "annotate_review",
-    title = "Annotate: Review / Remove Notes",
-    description = "Lists the notes taken from this pane; untick to drop.",
+    title = "Annotate: Review Notes",
+    description = "This pane's notes: paste, copy, restore, clear, or pick one to edit, retype or delete.",
     category = "Annotate",
     run = function(ctx)
-      local kept, dropped = review(ctx, ctx.block_id)
-      if kept then return { count = kept, dropped = dropped } end
+      review(ctx, { session_id = ctx.session_id, block_id = ctx.block_id })
     end,
   }
 
@@ -640,7 +795,7 @@ function M.setup(opts)
   rex.action{
     name = "annotate_undo",
     title = "Annotate: Restore Notes",
-    description = "Brings back the notes the last paste, copy or review drop took. Pasted text stays where it was pasted.",
+    description = "Brings back the notes the last paste, copy, clear or deletes in review took. Pasted text stays where it was pasted.",
     category = "Annotate",
     run = function(ctx)
       local count, restored = restore(ctx)
