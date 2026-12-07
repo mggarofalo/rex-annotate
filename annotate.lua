@@ -339,6 +339,36 @@ local function rex_bin(override)
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
 
+-- Keys pressed in the Rex app on another Mac run that Mac's copy of this
+-- plugin, with ctx.server naming the host the session lives on. The notes,
+-- the selection records and the watcher are files and a process on the
+-- host, so every action goes there: `rex -S host do` it and return.
+
+-- What `rex -S` takes for the host ctx.server names, from a `rex hosts
+-- --json` result, or nil when no host matches. ctx.server is the name the
+-- app gave that server; it is matched to a host's label, id or endpoint,
+-- and the answer is the label (or the endpoint when there is none). A
+-- machine's own server is never in its hosts list, so no match means here.
+function M.host_for(name, hosts)
+  for _, entry in ipairs(hosts and hosts.hosts or {}) do
+    local h = entry.host or entry
+    local endpoints = h.endpoints or {}
+    local label = h.label ~= "" and h.label or nil
+    local hit = name == h.label or name == h.id
+    for _, e in ipairs(endpoints) do hit = hit or name == e end
+    if hit then return label or endpoints[1] end
+  end
+end
+
+-- The `rex do` that runs action `name` on host, for ctx's pane, with args.
+function M.forward_argv(bin, host, name, ctx, args)
+  local argv = { bin, "-S", host, "do", name }
+  if ctx.session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = ctx.session_id end
+  if ctx.block_id then argv[#argv + 1] = "-b"; argv[#argv + 1] = ctx.block_id end
+  if args and next(args) then argv[#argv + 1] = "--args"; argv[#argv + 1] = rex.json.encode(args) end
+  return argv
+end
+
 -- One annotation per block: the quoted text, then the verdict.
 function M.format(items)
   local out = {}
@@ -574,6 +604,30 @@ function M.setup(opts)
   local SKIP, EDIT, PASTE, REVIEW, TAKE_BACK = "skip", "edit", "paste", "review", "take_back"
   local by_id = {}
   for _, r in ipairs(rows) do by_id[r.id] = r end
+
+  -- Registers an action that runs on the host of the session it was run
+  -- for (see M.host_for). The forwarded `rex do` starts detached, since
+  -- Rex kills a handler's undetached child when it returns; it waits there
+  -- for any prompt the action opens. A ctx.server that names no host runs
+  -- here, logged, so a name this was never seen with can't break local keys.
+  local function action(def)
+    local run = def.run
+    def.run = function(ctx, args)
+      if ctx.server ~= nil then
+        local bin = rex_bin(opts.rex)
+        local r = rex.exec({ bin, "hosts", "--json" })
+        local host = r and r.ok and M.host_for(ctx.server, rex.json.decode(r.stdout))
+        if host then
+          assert(rex.exec.start(M.forward_argv(bin, host, def.name, ctx, args), { detach = true }))
+          return { forwarded = host }
+        end
+        rex.log("warn", "annotate: no host in `rex hosts` matches ctx.server "
+          .. string.format("%q", tostring(ctx.server)) .. ", so " .. def.name .. " runs here")
+      end
+      return run(ctx, args)
+    end
+    rex.action(def)
+  end
 
   -- The list operations. Actions and palette rows both call these directly:
   -- an action run by rex.invoke can't prompt.
@@ -887,7 +941,7 @@ function M.setup(opts)
     return c and c.stdout or "", focus
   end
 
-  rex.action{
+  action{
     name = "annotate_add",
     title = "Annotate: Add Note to Last Selection",
     description = "The focused pane's last selection, else the newest from any pane, else the clipboard.",
@@ -925,7 +979,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  action{
     name = "annotate_paste",
     title = "Annotate: Paste Notes into Pane",
     description = "Pastes the notes taken from this pane into it, unsent. from: take another pane's notes.",
@@ -937,7 +991,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  action{
     name = "annotate_copy",
     title = "Annotate: Copy Notes",
     description = "Copies the notes taken from this pane to the clipboard.",
@@ -948,7 +1002,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  action{
     name = "annotate_review",
     title = "Annotate: Review Notes",
     description = "This pane's notes: paste, copy, restore, clear, or pick one to edit, retype or delete.",
@@ -959,7 +1013,7 @@ function M.setup(opts)
   }
 
   -- The id stays annotate_undo, so existing key bindings keep working.
-  rex.action{
+  action{
     name = "annotate_undo",
     title = "Annotate: Restore Notes",
     description = "Brings back the notes the last paste, copy, clear or deletes in review took. Pasted text stays where it was pasted.",
@@ -970,18 +1024,15 @@ function M.setup(opts)
     end,
   }
 
-  local function start_watcher(server, mode)
+  -- on this machine: a remote session's mode key is forwarded to its host
+  local function start_watcher(mode)
     local bin = rex_bin(opts.rex)
-    local argv = { bin }
-    if server then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
-    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(mode, PIDFILE, bin, MODULE, tostring(debounce)) }) do
-      argv[#argv + 1] = a
-    end
+    local argv = { bin, "do", "--all", "-e", WATCHER:format(mode, PIDFILE, bin, MODULE, tostring(debounce)) }
     rex.exec({ "mkdir", "-p", DIR })
     assert(rex.exec.start(argv, { detach = true }))
   end
 
-  rex.action{
+  action{
     name = "annotate_mode",
     title = "Annotate: Switch Record / Ask",
     description = "Record: selections are kept for the add key and nothing opens. Ask: every selection also opens the prompt.",
@@ -990,7 +1041,7 @@ function M.setup(opts)
       local _, running = watcher_pid()
       local mode = running == "record" and "ask" or "record"
       stop_watcher()
-      start_watcher(ctx.server, mode)
+      start_watcher(mode)
       -- Claude Code panes show the mode on the annotate mod's status line;
       -- elsewhere a one-row prompt shows it, closed by Enter or Escape
       local ok, err = pcall(M.note_mode, mode)
@@ -999,7 +1050,7 @@ function M.setup(opts)
         rex.ui.pick{ title = "annotate: " .. mode, items = { { id = "ok", title = "annotate: " .. mode,
           subtitle = mode == "ask" and "every selection opens the prompt" or "selections wait for the add key" } } }
       end
-      return { mode = mode, server = ctx.server }
+      return { mode = mode }
     end,
   }
 
@@ -1008,7 +1059,7 @@ function M.setup(opts)
   -- which the reload does refresh), and `rex config check`, which also runs
   -- this, can't stop a working one.
   if watch and not watcher_pid() then
-    local ok, err = pcall(start_watcher, nil, watch)
+    local ok, err = pcall(start_watcher, watch)
     if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
   end
 

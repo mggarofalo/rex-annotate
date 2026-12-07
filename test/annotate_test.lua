@@ -337,6 +337,66 @@ do
   os.remove(PIDF)
 end
 
+-- remote keys: a key pressed in another Mac's app runs that Mac's plugin
+-- with ctx.server set; the action goes to the session's host instead
+do
+  local HOSTS = { hosts = {
+    { host = { id = "host:mini", label = "mini", endpoints = { "https://mini-rex.example" } } },
+    { host = { id = "host:bare", label = "", endpoints = { "https://bare-rex.example" } } },
+  } }
+  eq("host_for: label", M.host_for("mini", HOSTS), "mini")
+  eq("host_for: id", M.host_for("host:mini", HOSTS), "mini")
+  eq("host_for: endpoint", M.host_for("https://mini-rex.example", HOSTS), "mini")
+  eq("host_for: no label gives the endpoint", M.host_for("host:bare", HOSTS), "https://bare-rex.example")
+  eq("host_for: unknown", M.host_for("mbp", HOSTS), nil)
+  eq("host_for: no hosts", M.host_for("mini", nil), nil)
+  local ctx = { server = "mini", session_id = "s1", block_id = "b1" }
+  eq("forward_argv: no args", table.concat(M.forward_argv("rex", "mini", "annotate_review", ctx, {}), " "),
+    "rex -S mini do annotate_review -s s1 -b b1")
+  local argv = M.forward_argv("rex", "mini", "annotate_add", ctx, { quote = "a b=c" })
+  eq("forward_argv: args as json", table.concat(argv, " ", 1, 10), "rex -S mini do annotate_add -s s1 -b b1 --args")
+  eq("forward_argv: args survive", rex.json.decode(argv[11]).quote, "a b=c")
+
+  local starts, logs = {}, {}
+  local saved_exec, saved_log = rex.exec, rex.log
+  rex.exec = setmetatable({ start = function(a, o) starts[#starts + 1] = { argv = a, opts = o }; return {} end },
+    { __call = function(_, a, o)
+      if a[2] == "version" then return { ok = true } end
+      if a[2] == "hosts" then return { ok = true, stdout = rex.json.encode(HOSTS) } end
+      return saved_exec(a, o)
+    end })
+  rex.log = function(level, msg) logs[#logs + 1] = level .. " " .. msg end
+  reset()
+  note("here", "b1", "yes", "s1")
+  answers, asked = {}, {}
+  -- every key's action forwards, and nothing runs or changes here
+  for _, name in ipairs({ "annotate_add", "annotate_review", "annotate_paste", "annotate_mode", "annotate_undo", "annotate_copy" }) do
+    local n = #starts
+    local r = invoke(name, {}, { server = "mini", session_id = "s1", block_id = "b1" })
+    eq(name .. " remote: forwarded", r and r.forwarded, "mini")
+    eq(name .. " remote: one rex do", #starts, n + 1)
+    eq(name .. " remote: argv", starts[#starts] and table.concat(starts[#starts].argv, " "),
+      "rex -S mini do " .. name .. " -s s1 -b b1")
+    eq(name .. " remote: detached", starts[#starts] and starts[#starts].opts.detach, true)
+  end
+  eq("remote: no prompt here", #asked, 0)
+  eq("remote: notes here untouched", #state().notes, 1)
+  -- a server name no host matches runs here, logged
+  answers = { NIL }
+  local n = #starts
+  invoke("annotate_review", {}, { server = "who", session_id = "s1", block_id = "b1" })
+  eq("unknown server: runs here", #asked, 1)
+  eq("unknown server: nothing forwarded", #starts, n)
+  eq("unknown server: logged", logs[#logs] and logs[#logs]:find('ctx.server "who"', 1, true) ~= nil, true)
+  -- no server: here, as before
+  answers, asked = { NIL }, {}
+  invoke("annotate_review", {}, { session_id = "s1", block_id = "b1" })
+  eq("local: runs here", #asked, 1)
+  eq("local: nothing forwarded", #starts, n)
+  rex.exec, rex.log = saved_exec, saved_log
+  reset()
+end
+
 -- typed text is a note as typed, never read as a type
 reset()
 add("q1", "b1", { text = "n revert that, not what I meant" })
