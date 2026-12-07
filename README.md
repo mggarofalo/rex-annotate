@@ -179,7 +179,8 @@ Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your 
 - The prompt opens in the command palette, not next to the selection, and as a list rather than a row of buttons. Rex can't place prompts anywhere else or draw buttons.
 - Every connected Rex app shows the prompt; answer it on any one.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
-- With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine whose app took the key. Copy Notes writes the clipboard of the machine running the session's Rex server, so from another machine's app it lands on the session's host.
+- With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste`, `xclip` or, on Windows, PowerShell's `Get-Clipboard` on the machine whose app took the key. Copy Notes writes the clipboard of the machine running the session's Rex server, so from another machine's app it lands on the session's host.
+- On Windows there is no selection watcher (it relies on `sh` and `ps`), so the add key always takes the clipboard. Loading the config logs that once, at info level. `rex` has to be on the server's `PATH` there.
 - The status-line hint names `⇧⌘A` whatever you bind; it appears only in Claude Code panes running the annotate mod.
 
 ## License
