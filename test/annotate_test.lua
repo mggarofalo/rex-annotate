@@ -207,9 +207,6 @@ eq("unrecord: gone", last_file().b1, nil)
 local notes_before = io.open(STATE .. "/rex-annotate.json") and io.open(STATE .. "/rex-annotate.json"):read("*a")
 M.record("b2", "s1", "x", 2000)
 eq("records: the notes file is untouched", io.open(STATE .. "/rex-annotate.json") and io.open(STATE .. "/rex-annotate.json"):read("*a"), notes_before)
-M.note_mode("ask", 3000)
-local mf = io.open(STATE .. "/rex-annotate-mode.json"); local mt = rex.json.decode(mf:read("*a")); mf:close()
-eq("mode file", mt.mode .. "|" .. mt.at, "ask|3000")
 
 -- the add key: the focused pane's record, else the newest, else the clipboard
 local now = os.time()
@@ -277,83 +274,55 @@ eq("key: alt+shift+cmd+a pastes", binds["alt+shift+cmd+a"], "annotate_paste")
 eq("key: cmd+shift+enter left to Rex", binds["cmd+shift+enter"], nil)
 local n_binds = 0
 for _ in pairs(binds) do n_binds = n_binds + 1 end
-eq("key: one key per bound action", n_binds, 4)
+eq("key: one key per bound action", n_binds, 3)
 for k in pairs(binds) do binds[k] = nil end
 M.setup{ watch = false, keys = { add = false } }
 eq("key: add unbound", binds["cmd+shift+a"], nil)
 eq("key: paste stays", binds["alt+shift+cmd+a"], "annotate_paste")
 M.setup{ watch = false }
 
--- the mode key: restarts the watcher in the other mode, notes the mode,
--- and opens a one-row prompt only outside Claude Code
+-- no mode: no annotate_mode action, no mode key, no mode file
+eq("no annotate_mode action", actions.annotate_mode, nil)
+eq("no shift+cmd+m binding", binds["cmd+shift+m"], nil)
+eq("no mode file", src:find("rex-annotate-mode", 1, true), nil)
+
+-- config load: watch true (the default) starts the watcher, false doesn't,
+-- and a running one is kept
 do
   local PIDF = STATE .. "/rex-annotate-watch.pid"
-  local starts, kills, ps_mode = {}, {}, nil
-  local saved_exec, saved_call = rex.exec, rex.block.call
+  local starts, running = {}, false
+  local saved_exec, saved_log = rex.exec, rex.log
+  local logs = {}
+  rex.log = function(level, msg) logs[#logs + 1] = level .. " " .. msg end
   rex.exec = setmetatable({ start = function(argv, o) starts[#starts + 1] = { argv = argv, opts = o }; return {} end },
     { __call = function(_, argv, o)
       if argv[1] == "ps" then
-        if not ps_mode then return { ok = false, stdout = "" } end
-        return { ok = true, stdout = 'rex do --all -e local MODE = "' .. ps_mode .. '" -- rex-annotate watcher\n' }
+        if not running then return { ok = false, stdout = "" } end
+        return { ok = true, stdout = 'rex do --all -e local PIDFILE, MODULE, DEBOUNCE = "p", "m", 0.3 -- rex-annotate watcher\n' }
       end
-      if argv[1] == "kill" then kills[#kills + 1] = argv[2]; return { ok = true } end
       if argv[2] == "version" then return { ok = true } end
       return saved_exec(argv, o)
     end })
-  local kind = "claude"
-  rex.block.call = function(_, method)
-    if kind == "unknown" then return nil end
-    if method == "process" then
-      return { foreground = { argv0 = kind == "claude" and "claude" or "zsh", invoked_path = "/bin/x", pid = 1, name = "x" } }
-    end
-    if method == "program_status" then return { records = {} } end
-  end
-  local function mode_file()
-    local f = io.open(STATE .. "/rex-annotate-mode.json"); local t = rex.json.decode(f:read("*a")); f:close(); return t
-  end
-  local function press_mode(running)
-    ps_mode = running
-    if running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
-    answers, asked = { NIL }, {}
-    return invoke("annotate_mode", {}, { session_id = "s1", block_id = "b1" })
-  end
-  local r = press_mode("record")
-  eq("mode key: record -> ask", r.mode, "ask")
-  eq("mode key: old watcher stopped", kills[#kills], "4242")
-  eq("mode key: new watcher in ask mode", starts[#starts].argv[#starts[#starts].argv]:match('^local MODE = "(%a+)"'), "ask")
-  eq("mode key: started detached", starts[#starts].opts.detach, true)
-  eq("mode key: mode file", mode_file().mode, "ask")
-  eq("mode key: mode file time", math.abs(mode_file().at - os.time()) <= 1, true)
-  eq("mode key: no prompt in a Claude pane", #asked, 0)
-  kind = "shell"
-  r = press_mode("ask")
-  eq("mode key: ask -> record", r.mode, "record")
-  eq("mode key: prompt in a shell pane", asked[1] and asked[1].title, "annotate: record")
-  eq("mode key: the prompt has one row", asked[1] and #asked[1].items, 1)
-  kind = "unknown"
-  os.remove(PIDF)
-  local nkill = #kills
-  r = press_mode(nil)
-  eq("mode key: none running starts record", r.mode, "record")
-  eq("mode key: nothing to kill", #kills, nkill)
-  eq("mode key: prompt when the pane can't be described", asked[1] and asked[1].title, "annotate: record")
-  -- the mode file is only a notice: the watcher never reads it
-  eq("watcher never reads the mode file", src:match("local WATCHER = %[==%[\n(.-)%]==%]"):find("rex-annotate-mode", 1, true), nil)
-  -- config load: watch picks the mode; true means record; a running watcher is kept
-  local function load_with(watch, running)
-    os.remove(PIDF); ps_mode = running
-    if running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
+  local function load_with(watch, is_running)
+    os.remove(PIDF); running = is_running
+    if is_running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
     local n = #starts
     M.setup{ watch = watch }
-    return #starts > n and starts[#starts].argv[#starts[#starts].argv]:match('^local MODE = "(%a+)"') or "none"
+    return #starts > n and "started" or "none"
   end
-  eq("watch default starts record", load_with(nil), "record")
-  eq("watch true starts record", load_with(true), "record")
-  eq("watch ask starts ask", load_with("ask"), "ask")
+  eq("watch default starts the watcher", load_with(nil), "started")
+  eq("watcher started detached", starts[#starts].opts.detach, true)
+  eq("watcher script has no mode", starts[#starts].argv[#starts[#starts].argv]:find("MODE", 1, true), nil)
+  eq("watcher script starts with a local, not a hyphen", starts[#starts].argv[#starts[#starts].argv]:match("^local "), "local ")
+  eq("watch true starts the watcher", load_with(true), "started")
   eq("watch false starts none", load_with(false), "none")
-  eq("reload keeps a running watcher", load_with("ask", "record"), "none")
+  eq("reload keeps a running watcher", load_with(true, true), "none")
+  eq("old string record still records", load_with("record"), "started")
+  local nlogs = #logs
+  eq("old string ask records", load_with("ask"), "started")
+  eq("old string ask warns", #logs == nlogs + 1 and logs[#logs]:find('"ask" is gone', 1, true) ~= nil, true)
   M.setup{ watch = false }
-  rex.exec, rex.block.call = saved_exec, saved_call
+  rex.exec, rex.log = saved_exec, saved_log
   os.remove(PIDF)
 end
 
@@ -393,7 +362,7 @@ do
   answers, asked = {}, {}
   board.text, board.reads = "copied on this Mac", 0
   -- every key's action forwards, and nothing runs or changes here
-  for _, name in ipairs({ "annotate_add", "annotate_review", "annotate_paste", "annotate_mode", "annotate_undo", "annotate_copy" }) do
+  for _, name in ipairs({ "annotate_add", "annotate_review", "annotate_paste", "annotate_undo", "annotate_copy" }) do
     local n = #starts
     local r = invoke(name, {}, { server = "mini", session_id = "s1", block_id = "b1" })
     eq(name .. " remote: forwarded", r and r.forwarded, "mini")
@@ -403,7 +372,7 @@ do
     eq(name .. " remote: detached", starts[#starts] and starts[#starts].opts.detach, true)
   end
   -- the add key carries this Mac's clipboard, for the host to fall back on
-  local add_start = starts[#starts - 5]
+  local add_start = starts[#starts - 4]
   eq("add remote: this Mac's clipboard sent", add_start and rex.json.decode(add_start.opts.stdin).clipboard,
     "copied on this Mac")
   eq("add remote: clipboard read here once", board.reads, 1)
@@ -905,12 +874,10 @@ local f = io.open(STATE .. "/rex-annotate.json", "w"); f:write('[{"quote":"old",
 add("new", "b1", "v1", "")
 eq("legacy array migrates", #state().notes, 2)
 
--- the watcher: reads the quote at once, asks only for the latest selection
--- once it settles, starts annotate_add without waiting, kills the one still
--- asking, and forgets closed panes
+-- the watcher: reads the quote at once, records only the latest selection
+-- once it settles, opens nothing, and forgets closed panes
 local wsrc = src:match("local WATCHER = %[==%[\n(.-)%]==%]")
-local function watcher(mode) return wsrc:format(mode, STATE .. "/w.pid", "/fake/rex", "annotate.lua", "0.3") end
-local w = watcher("ask")
+local w = wsrc:format(STATE .. "/w.pid", "annotate.lua", "0.3")
 local handlers, started, killed = {}, {}, 0
 local real_on, real_every, real_after, real_start = rex.on, rex.every, rex.after, rex.exec.start
 rex.on = function(name, fn) handlers[name] = fn end
@@ -947,75 +914,55 @@ rex.block.call = function(t, method, p)
   return real_block_call(t, method, p)
 end
 assert((loadstring or load)(w))()
+os.remove(LASTF)
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "hello there" })
-eq("watcher waits for the selection to settle", #started, 0)
+eq("watcher waits for the selection to settle", (last_file() or {}).B, nil)
 eq("watcher's wait is the debounce", timers[1] and timers[1].seconds, 0.3)
 settle()
-eq("watcher starts annotate_add", started[1] and table.concat(started[1].argv, " "),
-  "/fake/rex do -s S annotate_add quote=hello there session_id=S block_id=B")
--- undetached, Rex kills it when the handler returns, before the prompt opens
-eq("watcher starts annotate_add detached", started[1] and started[1].opts and started[1].opts.detach, true)
+eq("watcher records the selection", last_file().B.text .. "|" .. last_file().B.session_id, "hello there|S")
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { id = "c1" })
 eq("watcher reads a large copy at once", read_calls, 1)
-eq("the open prompt stays until the new selection settles", killed, 0)
 settle()
-eq("newer selection kills the open prompt", killed, 1)
-eq("newer selection opens one for the new quote", started[2] and started[2].argv[6], "quote=big copy")
-started[2].alive = false
-handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "third" })
-settle()
-eq("nothing to kill when the last one ended", killed, 1)
--- a triple click: the word, then the line; only the line asks, in its pane
-local before = #started
+eq("a large copy is recorded", last_file().B.text, "big copy")
+-- a triple click: the word, then the line; only the line counts, in its pane
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "word" })
 handlers["terminal.selection_copied"]({ session_id = "S2", block_id = "B2" }, { text = "the whole word line" })
 settle()
-eq("triple click asks once", #started, before + 1)
-eq("triple click asks for the line", started[#started].argv[6], "quote=the whole word line")
-eq("triple click asks in the line's pane", started[#started].argv[4] .. "|" .. started[#started].argv[8], "S2|block_id=B2")
--- the same text twice in a row asks once, even spaced past the debounce
-before = #started
+eq("triple click: the word isn't recorded", last_file().B.text, "big copy")
+eq("triple click records the line in its pane", last_file().B2.text .. "|" .. last_file().B2.session_id, "the whole word line|S2")
+-- the same text twice in a row counts once, even spaced past the debounce
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "twice" })
 settle()
-handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "twice" })
+handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B3" }, { text = "twice" })
 settle()
-eq("same text twice asks once", #started, before + 1)
--- a stopped watcher's pending selection asks nothing
-before = #started
+eq("same text twice counts once", last_file().B3, nil)
+-- a stopped watcher's pending selection records nothing
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "late" })
 os.rename(STATE .. "/w.pid", STATE .. "/w.pid.off")
 settle()
 os.rename(STATE .. "/w.pid.off", STATE .. "/w.pid")
-eq("stopped watcher: pending selection asks nothing", #started, before)
--- a program's copy in a vim pane asks nothing and reads nothing; Rex's selection there does ask
-local before_start, before_read = #started, read_calls
+eq("stopped watcher: pending selection records nothing", last_file().B.text, "twice")
+-- a program's copy in a vim pane reads nothing; Rex's selection there counts
+local before_read = read_calls
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { id = "c9" })
 settle()
-eq("vim copy: no annotate_add", #started, before_start)
 eq("vim copy: no clipboard_read", read_calls, before_read)
+eq("vim copy: not recorded", last_file().V, nil)
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "V" }, { text = "vim selection" })
 settle()
-eq("vim selection: annotate_add", #started, before_start + 1)
-eq("vim selection quote", started[#started].argv[6], "quote=vim selection")
-eq("ask mode records too", last_file().V.text, "vim selection")
--- record mode: records, opens nothing
+eq("vim selection recorded", last_file().V.text, "vim selection")
+eq("watcher opens nothing", #started, 0)
 os.remove(LASTF)
-assert((loadstring or load)(watcher("record")))()
-before = #started
-handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "B" }, { text = "to paste elsewhere" })
-settle()
-eq("record mode: no annotate_add", #started, before)
-eq("record mode: recorded", last_file().B.text .. "|" .. last_file().B.session_id, "to paste elsewhere|S")
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "word" })
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "the whole line" })
 settle()
-eq("record mode: triple click records the line", last_file().B.text, "the whole line")
+eq("triple click records the line", last_file().B.text, "the whole line")
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { text = "yanked" })
 settle()
-eq("record mode: a vim yank is not recorded", last_file().V, nil)
+eq("a vim yank is not recorded", last_file().V, nil)
 handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "   " })
 settle()
-eq("record mode: blank copy ignored", last_file().B.text, "the whole line")
+eq("blank copy ignored", last_file().B.text, "the whole line")
 handlers["block_closed"]({ session_id = "S" }, { block_id = "B" })
 eq("watcher: block_closed ends the pane's record", last_file().B, nil)
 reset()
@@ -1041,11 +988,11 @@ for _, bad in ipairs({ -1, "0.3", 0 / 0, math.huge }) do
 end
 if not pcall(M.setup, { watch = false, debounce = 0 }) then out[#out + 1] = "FAIL setup refuses debounce 0" end
 -- setup checks watch
-for _, bad in ipairs({ "often", 1, "Record" }) do
+for _, bad in ipairs({ "often", 1, "Record", "Ask" }) do
   if pcall(M.setup, { watch = bad }) then out[#out + 1] = "FAIL setup accepts watch " .. tostring(bad) end
 end
 local ok_w, err_w = pcall(M.setup, { watch = "often" })
-if ok_w or not tostring(err_w):find('"record", "ask" or false', 1, true) then
+if ok_w or not tostring(err_w):find("watch must be true or false", 1, true) then
   out[#out + 1] = "FAIL watch error names the allowed values: " .. tostring(err_w)
 end
 reset()
