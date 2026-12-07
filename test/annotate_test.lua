@@ -271,6 +271,8 @@ os.remove(LASTF)
 for k in pairs(binds) do binds[k] = nil end
 M.setup{ watch = false }
 eq("key: cmd+shift+a", binds["cmd+shift+a"], "annotate_add")
+-- Rex warns at config load about a def field it doesn't know
+for name, def in pairs(actions) do eq(name .. ": no forward field reaches Rex", def.forward, nil) end
 eq("key: alt+shift+cmd+a", binds["alt+shift+cmd+a"], "annotate_add")
 for k in pairs(binds) do binds[k] = nil end
 M.setup{ watch = false, keys = { add = false } }
