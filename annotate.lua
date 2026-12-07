@@ -620,7 +620,9 @@ function M.setup(opts)
   -- def.forward(args), when set, returns the args to send, adding what only
   -- this machine has.
   local function action(def)
+    -- forward is ours: Rex warns about a def field it doesn't know
     local run, forward = def.run, def.forward
+    def.forward = nil
     def.run = function(ctx, args)
       if ctx.server ~= nil then
         local bin = rex_bin(opts.rex)
