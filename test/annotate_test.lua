@@ -242,10 +242,24 @@ reset(); press("b2", "v1", "")
 eq("add key: expired record, clipboard instead", last_note().quote, "clip text")
 eq("add key: clipboard attributed to the focused pane", last_note().block_id, "b2")
 eq("add key: clipboard read once", board.reads, 1)
+-- forwarded from another Mac: its clipboard, never this one's, and only
+-- when there is no record
+board.text, board.reads = "host clip", 0
+reset(); answers, asked = { "v1", "" }, {}
+invoke("annotate_add", { clipboard = "their clip" }, { session_id = "s1", block_id = "b2" })
+eq("add key: the keypress Mac's clipboard", last_note().quote, "their clip")
+eq("add key: this machine's clipboard not read", board.reads, 0)
+put_last({ b2 = { text = "recorded here", session_id = "s1", at = now } })
+answers, asked = { "v1", "" }, {}
+invoke("annotate_add", { clipboard = "their clip" }, { session_id = "s1", block_id = "b2" })
+eq("add key: a record beats the sent clipboard", last_note().quote, "recorded here")
+os.remove(LASTF)
 os.remove(LASTF); board.text = ""
 local n_before = #state().notes
-press("b2")
-eq("add key: nothing at all opens nothing", #asked, 0)
+press("b2", NIL)
+-- the key may have run on another Mac: say so rather than do nothing
+eq("add key: nothing at all says so", #asked == 1 and asked[1].title, "annotate: nothing to annotate")
+eq("add key: the notice is one row", #asked[1].items, 1)
 eq("add key: nothing at all saves nothing", #state().notes, n_before)
 put_last({ b1 = { text = "recorded", session_id = "s1", at = now } })
 add("scripted", "b2", "v1", "")
@@ -353,9 +367,11 @@ do
   local ctx = { server = "mini", session_id = "s1", block_id = "b1" }
   eq("forward_argv: no args", table.concat(M.forward_argv("rex", "mini", "annotate_review", ctx, {}), " "),
     "rex -S mini do annotate_review -s s1 -b b1")
-  local argv = M.forward_argv("rex", "mini", "annotate_add", ctx, { quote = "a b=c" })
-  eq("forward_argv: args as json", table.concat(argv, " ", 1, 10), "rex -S mini do annotate_add -s s1 -b b1 --args")
-  eq("forward_argv: args survive", rex.json.decode(argv[11]).quote, "a b=c")
+  eq("forward_argv: no args, no stdin", select(2, M.forward_argv("rex", "mini", "annotate_review", ctx, {})), nil)
+  local argv, stdin = M.forward_argv("rex", "mini", "annotate_add", ctx, { quote = "secret b=c" })
+  -- args can hold selected text: on stdin, where ps can't show them
+  eq("forward_argv: args from stdin", table.concat(argv, " "), "rex -S mini do annotate_add -s s1 -b b1 --args -")
+  eq("forward_argv: args survive", rex.json.decode(stdin).quote, "secret b=c")
 
   local starts, logs = {}, {}
   local saved_exec, saved_log = rex.exec, rex.log
@@ -369,6 +385,7 @@ do
   reset()
   note("here", "b1", "yes", "s1")
   answers, asked = {}, {}
+  board.text, board.reads = "copied on this Mac", 0
   -- every key's action forwards, and nothing runs or changes here
   for _, name in ipairs({ "annotate_add", "annotate_review", "annotate_paste", "annotate_mode", "annotate_undo", "annotate_copy" }) do
     local n = #starts
@@ -376,9 +393,19 @@ do
     eq(name .. " remote: forwarded", r and r.forwarded, "mini")
     eq(name .. " remote: one rex do", #starts, n + 1)
     eq(name .. " remote: argv", starts[#starts] and table.concat(starts[#starts].argv, " "),
-      "rex -S mini do " .. name .. " -s s1 -b b1")
+      "rex -S mini do " .. name .. " -s s1 -b b1" .. (name == "annotate_add" and " --args -" or ""))
     eq(name .. " remote: detached", starts[#starts] and starts[#starts].opts.detach, true)
   end
+  -- the add key carries this Mac's clipboard, for the host to fall back on
+  local add_start = starts[#starts - 5]
+  eq("add remote: this Mac's clipboard sent", add_start and rex.json.decode(add_start.opts.stdin).clipboard,
+    "copied on this Mac")
+  eq("add remote: clipboard read here once", board.reads, 1)
+  -- a given quote needs no clipboard
+  invoke("annotate_add", { quote = "q" }, { server = "mini", session_id = "s1", block_id = "b1" })
+  local given = rex.json.decode(starts[#starts].opts.stdin)
+  eq("add remote with a quote: no clipboard", tostring(given.clipboard) .. "|" .. given.quote, "nil|q")
+  eq("add remote with a quote: no clipboard read", board.reads, 1)
   eq("remote: no prompt here", #asked, 0)
   eq("remote: notes here untouched", #state().notes, 1)
   -- a server name no host matches runs here, logged
@@ -628,6 +655,20 @@ eq("from: count", res and res.count, 1)
 eq("from: into the target", pasted[1] and pasted[1].p.block_id, "b9")
 eq("from: b2's notes", quotes(state().last), "d")
 invoke("annotate_undo", {})
+-- review with nothing to show says so, and a deleted last note doesn't
+do
+  local f = STATE .. "/rex-annotate.json"
+  local h = io.open(f); local saved = h:read("*a"); h:close()
+  os.remove(f)
+  answers, asked = { NIL }, {}
+  from("b1", "annotate_review")
+  eq("review empty: says so", #asked == 1 and asked[1].title, "annotate: no notes in this pane")
+  add("only", "b1", "v1", "", NIL)
+  answers, asked = { "n1", "delete", NIL }, {}
+  from("b1", "annotate_review")
+  eq("review: deleting the last note shows no notice", asked[#asked].title ~= "annotate: no notes in this pane", true)
+  h = io.open(f, "w"); h:write(saved); h:close()
+end
 -- review: one pane
 answers, asked = { "n2", "delete", "close" }, {}
 from("b1", "annotate_review")
