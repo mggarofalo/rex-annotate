@@ -162,6 +162,8 @@ A note added without `block_id` belongs to no pane: review and copy in any pane 
 
 Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`, from Claude Code panes only: it asks Rex for the pane's foreground process and program status first) it reads the text at once (Rex keeps a large copy only a minute or so). Once no newer selection has come for `debounce` seconds (0.3 by default), it records the latest text for its pane: a triple click copies the word and then the line, and only the line counts. In ask mode it then starts `annotate_add` with the text, without waiting for it, and a newer selection stops the one still asking; Rex closes a prompt whose action stopped. The same text copied twice within a second or two counts once. When Rex reports a pane closed (`block_closed`), the watcher drops that pane's notes and record. If it wasn't running then, the next annotate action drops notes whose session no longer lists their pane; notes whose session can't be found (a destroyed session, or another server's) are kept. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; A reload keeps its mode too. `cmd+shift+m` restarts it in the other mode, which also picks up a changed watcher or `debounce`.
 
+Keys pressed in a Rex app on another machine run that machine's copy of annotate, with `ctx.server` naming the host the session lives on. The notes, the records and the watcher belong to that host, so every annotate action looks `ctx.server` up in `rex hosts --json` (by label, id or endpoint) and runs itself there with a detached `rex -S <host> do <action> -s <session> -b <pane>`, then returns. A name that matches no host runs where it was pressed, with a warning in the server log. Install annotate on both machines; the watcher only needs to run on the one that hosts the sessions.
+
 ## Test
 
 ```sh
@@ -175,7 +177,7 @@ Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your 
 - The prompt opens in the command palette, not next to the selection, and as a list rather than a row of buttons. Rex can't place prompts anywhere else or draw buttons.
 - Every connected Rex app shows the prompt; answer it on any one.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
-- With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server.
+- With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server. Copy Notes writes that machine's clipboard too, so from another machine's app it lands on the session's host.
 - The status-line hint names `⌥⇧⌘A` whatever you bind; it appears only in Claude Code panes running the annotate mod.
 
 ## License
