@@ -4,7 +4,7 @@
 --   require("annotate").setup{
 --     keys = { add = "alt+a", undo = "alt+z" }, -- false leaves a key unbound
 --     verdicts = { { label = "yes, do it", note = "yes" }, "looks good" },
---     watch = "ask",                           -- prompt on every selection
+--     watch = false,                           -- record no selections
 --     debounce = 0.3,                          -- seconds a selection must settle
 --   }
 --
@@ -13,7 +13,7 @@
 -- The add key (cmd+shift+a) opens a prompt for the
 -- focused pane's last selection, else the newest of any pane, else the
 -- clipboard, and asks for a response: yes, explain, no, change this,
--- context. In ask mode (the mode key) every selection opens it at once. Its first row is the quote itself, which saves
+-- context. Its first row is the quote itself, which saves
 -- nothing, so a stray Enter can't. Each response opens a field for more
 -- words (Enter alone saves the bare response, except where the response
 -- needs text); text typed into the prompt is a note as typed. After a save
@@ -29,7 +29,6 @@ local M = {}
 
 M.defaults = {
   keys = {
-    mode = "cmd+shift+m",       -- switch between record and ask
     add = "cmd+shift+a",        -- annotate the last selection
     paste = "alt+shift+cmd+a",  -- paste the focused pane's notes into it
     copy = false,               -- copy the focused pane's notes to the clipboard
@@ -46,12 +45,12 @@ M.defaults = {
     { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", required = true },
     { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
   },
-  -- what the watcher started at config load does with a selection:
-  -- "record" keeps it for the add key, "ask" also opens the prompt, false
-  -- starts no watcher. true means "record".
-  watch = "record",
-  -- seconds a selection must stay unchanged before it asks: a double or
-  -- triple click copies the word first, then the line
+  -- true: a watcher started at config load records each selection for
+  -- the add key. false: no watcher, so the add key falls back to the
+  -- clipboard.
+  watch = true,
+  -- seconds a selection must stay unchanged before it is recorded: a
+  -- double or triple click copies the word first, then the line
   debounce = 0.3,
 }
 
@@ -193,28 +192,18 @@ function M.last_selection(block_id, now)
   return best, best_id
 end
 
--- The mode key writes the new mode here for the Claude Code mod to show.
--- Nothing reads it back: the watcher's mode is the argument it started with.
-local MODE_FILE = DIR .. "/rex-annotate-mode.json"
-function M.note_mode(mode, now)
-  write_private(MODE_FILE, rex.json.encode({ mode = mode, at = now or os.time() }))
-end
-
 -- The selection watcher: config actions can't hear events, so a `rex do`
 -- script runs on this machine (where the actions and the list live),
--- records every selection, and in ask mode asks annotate_add about it. Its
--- mode is the argument it was started with, in the first line of its script
--- so ps shows it. There is no pane: the pidfile is the only trace. A watcher
--- that finds the pidfile gone, or naming another process, stops: that is
--- how the mode key replaces it, and two that started at once settle on the
--- last one to write it.
+-- records every selection. There is no pane: the pidfile is the only
+-- trace. A watcher that finds the pidfile gone, or naming another process,
+-- stops: removing the pidfile stops it, and two that started at once settle
+-- on the last one to write it.
 local PIDFILE = DIR .. "/rex-annotate-watch.pid"
 -- this file, for the watcher to load M.forget and M.record from
 local MODULE = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
 local MARK = "rex-annotate watcher" -- in the script text, so ps shows it
 local WATCHER = [==[
-local MODE = %q -- rex-annotate watcher
-local PIDFILE, REX, MODULE, DEBOUNCE = %q, %q, %q, %s
+local PIDFILE, MODULE, DEBOUNCE = %q, %q, %s -- rex-annotate watcher
 local T = "com.superlogical.terminal"
 local A = dofile(MODULE)
 local me = rex.exec({ "sh", "-c", "echo $PPID" }).stdout:gsub("%%s", "")
@@ -239,27 +228,8 @@ end)
 -- Only a selection that stays the latest for DEBOUNCE seconds counts: a
 -- triple click copies the word, then the line, and only the line should.
 -- It is recorded as its pane's last selection, for the add key and the
--- Claude Code mod's hint. In ask mode annotate_add then runs without
--- waiting, so a newer selection kills the one still asking, which closes
--- its prompt (Rex ends a prompt whose action stopped waiting); a note it
--- already saved stays saved. In record mode nothing opens, and a prompt the
--- add key opened stays as it is.
--- It starts detached: Rex kills a handler's undetached child when the
--- handler returns, before annotate_add can open its prompt. A detached
--- handle still answers running() and kill().
-local prev, prev_at, open, pending = nil, 0, nil, nil
-local function ask(session_id, block_id, text)
-  if owner() ~= me then return end
-  if open and open:running() then open:kill() end
-  -- runs on this machine; -s lets the action reach the pane's session
-  local argv = { REX, "do" }
-  if session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = session_id end
-  for _, a in ipairs({ "annotate_add", "quote=" .. text,
-    "session_id=" .. tostring(session_id or ""), "block_id=" .. tostring(block_id or "") }) do
-    argv[#argv + 1] = a
-  end
-  open = rex.exec.start(argv, { detach = true })
-end
+-- Claude Code mod's hint. Nothing opens: the add key asks about it.
+local prev, prev_at, pending = nil, 0, nil
 -- only: when set, a check on the source pane, run before the text is read
 local function on_copy(method, only)
   return function(ctx, ev)
@@ -282,7 +252,6 @@ local function on_copy(method, only)
       if owner() ~= me then return end
       local ok, err = pcall(A.record, block_id, session_id, text)
       if not ok then rex.log("warn", "annotate: selection not recorded: " .. tostring(err)) end
-      if MODE == "ask" then ask(session_id, block_id, text) end
     end)
   end
 end
@@ -308,22 +277,13 @@ local function read_pid()
   return pid
 end
 
--- The pid in the pidfile, when that process is still a watcher, and the
--- mode it was started in (from its script, which ps shows).
+-- The pid in the pidfile, when that process is still a watcher (its
+-- script, which ps shows, holds MARK).
 local function watcher_pid()
   local pid = read_pid()
   if not (pid and pid:match("^%d+$")) then return nil end
   local r = rex.exec({ "ps", "-ww", "-o", "command=", "-p", pid })
-  if r and r.ok and r.stdout:find(MARK, 1, true) then
-    return pid, r.stdout:match('local MODE = "(%a+)" %-%- ' .. MARK:gsub("%-", "%%-"))
-  end
-end
-
-local function stop_watcher()
-  local pid = watcher_pid()
-  os.remove(PIDFILE)
-  if pid then rex.exec({ "kill", pid }) end
-  return pid ~= nil
+  if r and r.ok and r.stdout:find(MARK, 1, true) then return pid end
 end
 
 -- The server's PATH is minimal on macOS, so also try the app's own copy.
@@ -598,9 +558,15 @@ function M.setup(opts)
   local rows = verdict_rows(opts.verdicts or M.defaults.verdicts)
   local watch = opts.watch
   if watch == nil then watch = M.defaults.watch end
-  if watch == true then watch = "record" end
-  if watch ~= false and watch ~= "record" and watch ~= "ask" then
-    error('annotate: watch must be "record", "ask" or false', 2)
+  -- the strings from when there were two modes: "record" is true; "ask"
+  -- is gone, so it records too, and says so in the server log
+  if watch == "record" then watch = true end
+  if watch == "ask" then
+    rex.log("warn", 'annotate: watch = "ask" is gone; selections are recorded for the add key (watch = true)')
+    watch = true
+  end
+  if type(watch) ~= "boolean" then
+    error("annotate: watch must be true or false", 2)
   end
   local debounce = opts.debounce
   if debounce == nil then debounce = M.defaults.debounce end
@@ -981,7 +947,7 @@ function M.setup(opts)
       return out
     end,
     run = function(ctx, args)
-      -- a given quote (the watcher, a script) names its own pane; otherwise
+      -- a given quote (a script) names its own pane; otherwise
       -- the last selection does, or the focused pane for clipboard text
       local quote, src, origin = args.quote, { session_id = args.session_id, block_id = args.block_id }, nil
       if not quote then
@@ -1060,42 +1026,20 @@ function M.setup(opts)
     end,
   }
 
-  -- on this machine: a remote session's mode key is forwarded to its host
-  local function start_watcher(mode)
+  local function start_watcher()
     local bin = rex_bin(opts.rex)
-    local argv = { bin, "do", "--all", "-e", WATCHER:format(mode, PIDFILE, bin, MODULE, tostring(debounce)) }
+    local argv = { bin, "do", "--all", "-e", WATCHER:format(PIDFILE, MODULE, tostring(debounce)) }
     rex.exec({ "mkdir", "-p", DIR })
     assert(rex.exec.start(argv, { detach = true }))
   end
 
-  action{
-    name = "annotate_mode",
-    title = "Annotate: Switch Record / Ask",
-    description = "Record: selections are kept for the add key and nothing opens. Ask: every selection also opens the prompt.",
-    category = "Annotate",
-    run = function(ctx)
-      local _, running = watcher_pid()
-      local mode = running == "record" and "ask" or "record"
-      stop_watcher()
-      start_watcher(mode)
-      -- Claude Code panes show the mode on the annotate mod's status line;
-      -- elsewhere a one-row prompt shows it, closed by Enter or Escape
-      local ok, err = pcall(M.note_mode, mode)
-      if not ok then rex.log("warn", "annotate: mode not noted: " .. tostring(err)) end
-      if M.pane_kind(rex.block.call, ctx.session_id, ctx.block_id) ~= "claude" then
-        notice("annotate: " .. mode,
-          mode == "ask" and "every selection opens the prompt" or "selections wait for the add key")
-      end
-      return { mode = mode }
-    end,
-  }
-
   -- A config load starts one only when none is running: a reload keeps the
-  -- one it has, in its mode (it only calls the module and annotate_add,
-  -- which the reload does refresh), and `rex config check`, which also runs
-  -- this, can't stop a working one.
+  -- one it has (it only calls the module, which the reload does refresh),
+  -- and `rex config check`, which also runs this, can't stop a working one.
+  -- To run a changed WATCHER or debounce, kill the pid in PIDFILE, then
+  -- reload.
   if watch and not watcher_pid() then
-    local ok, err = pcall(start_watcher, watch)
+    local ok, err = pcall(start_watcher)
     if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
   end
 

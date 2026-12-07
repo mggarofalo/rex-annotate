@@ -48,7 +48,6 @@ rex config reload
 | Key | Action |
 | --- | --- |
 | `cmd+shift+a` | Annotate the last selection |
-| `cmd+shift+m` | Switch between record (the default) and ask, which opens the prompt on every selection |
 | `alt+shift+cmd+a` | Paste this pane's notes into it |
 | (palette) | **Annotate: Copy Notes** copies this pane's notes to the clipboard (unbound: `cmd+shift+c` is Rex's copy mode) |
 | `cmd+shift+r` | **Annotate: Review Notes**: paste, copy, restore or clear this pane's notes, or pick one to edit, retype or delete |
@@ -84,11 +83,9 @@ After you save, a second prompt offers the next step. Its title says what you sa
 
 Escape closes it, to keep annotating. Review comes first because Enter picks the first row, and review's own first row only closes it, so two stray Enters after a save paste nothing.
 
-In ask mode, selecting new text while a prompt is open closes that prompt and opens one for the new text. A note you already saved stays saved. In record mode a new selection is recorded and an open prompt stays as it is.
+Selecting new text while a prompt is open records it; the open prompt stays as it is.
 
 Selecting the same text in the same pane again replaces your earlier answer, so you can change your mind.
-
-**Ask mode:** to have every selection open the prompt, as before, press `cmd+shift+m`, or set `watch = "ask"`. Press it again to go back to record mode. The new mode shows for a moment: Claude Code panes with the annotate mod show `annotate: ask` or `annotate: record` on their status line for about 3 seconds, and when the focused pane isn't running Claude Code (or Rex can't tell), a one-row prompt names the mode; Enter or Escape closes it.
 
 There is no side pane while you annotate. `cmd+shift+r` opens review, the one place for this pane's notes. With no notes in the pane and nothing to restore, it shows a one-row notice saying so instead. Its title counts them (`Review · 3 notes`), and its rows are, in order:
 
@@ -107,7 +104,7 @@ When you're done, pick the paste row after a save, or press `alt+shift+cmd+a` in
 
 Every action is also in the command palette, under **Annotate**.
 
-Selections inside Claude Code, which handles the mouse itself, are picked up through its clipboard copy (OSC 52): it copies a selection when you let go, unless auto-copy is off in its `/config`. A program's copy counts as a selection only when the pane is running Claude Code in the foreground: its process is `claude`, or it reported a `claude-code` status to Rex. A vim yank or another app's copy button is neither recorded nor asked about. Claude Code's own `/copy` counts, because nothing tells it apart from a selection; in ask mode, Escape dismisses its prompt. If Rex can't say what the pane runs, the copy counts rather than lose a selection. Rex's own mouse selection counts in every pane, shells included.
+Selections inside Claude Code, which handles the mouse itself, are picked up through its clipboard copy (OSC 52): it copies a selection when you let go, unless auto-copy is off in its `/config`. A program's copy counts as a selection only when the pane is running Claude Code in the foreground: its process is `claude`, or it reported a `claude-code` status to Rex. A vim yank or another app's copy button is not recorded. Claude Code's own `/copy` counts, because nothing tells it apart from a selection. If Rex can't say what the pane runs, the copy counts rather than lose a selection. Rex's own mouse selection counts in every pane, shells included.
 
 ## Configure
 
@@ -115,7 +112,7 @@ Every key and every canned response can be changed. A response is a string, or a
 
 ```lua
 require("annotate").setup{
-  keys = { mode = "alt+cmd+a", undo = "alt+cmd+z" },
+  keys = { add = "alt+cmd+a", undo = "alt+cmd+z" },
   verdicts = { { label = "looks good", note = "lgtm" }, "change this", "explain this to me", "out of scope" },
 }
 ```
@@ -125,7 +122,6 @@ The defaults:
 ```lua
 require("annotate").setup{
   keys = {
-    mode = "cmd+shift+m",
     add = "cmd+shift+a",
     paste = "alt+shift+cmd+a",
     copy = false,
@@ -139,7 +135,7 @@ require("annotate").setup{
     { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", required = true },
     { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
   },
-  watch = "record", -- "record": keep selections for the add key; "ask": also prompt on each; false: no watcher (true means "record")
+  watch = true, -- true: record selections for the add key; false: no watcher, so the add key reads the clipboard
   debounce = 0.3, -- seconds a selection must stay the latest before it counts
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
@@ -147,7 +143,7 @@ require("annotate").setup{
 
 Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too: `notes` holds each note's `quote`, `note`, the `session_id` and `block_id` it came from, and the time (`at`); `last` holds what the last paste, copy, clear or deletes in review took, for Restore Notes.
 
-Recorded selections are kept in `rex-annotate-last.json` beside it: one entry per pane, keyed by block id, with the selected `text`, its `session_id` and the time (`at`, seconds since the epoch). Selected text can be anything, a password too, so the file is readable only by you (mode 0600), and an entry is ignored and later dropped 10 minutes after it was made. It also ends when you save a note on it, when a newer selection in its pane replaces it, or when its pane closes. The mode key writes `rex-annotate-mode.json` (`mode`, `at`) for the annotate mod's notice; nothing else reads it.
+Recorded selections are kept in `rex-annotate-last.json` beside it: one entry per pane, keyed by block id, with the selected `text`, its `session_id` and the time (`at`, seconds since the epoch). Selected text can be anything, a password too, so the file is readable only by you (mode 0600), and an entry is ignored and later dropped 10 minutes after it was made. It also ends when you save a note on it, when a newer selection in its pane replaces it, or when its pane closes.
 
 Scripts can add annotations without the prompt:
 
@@ -159,7 +155,14 @@ A note added without `block_id` belongs to no pane: review and copy in any pane 
 
 ## How it works
 
-Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`, from Claude Code panes only: it asks Rex for the pane's foreground process and program status first) it reads the text at once (Rex keeps a large copy only a minute or so). Once no newer selection has come for `debounce` seconds (0.3 by default), it records the latest text for its pane: a triple click copies the word and then the line, and only the line counts. In ask mode it then starts `annotate_add` with the text, without waiting for it, and a newer selection stops the one still asking; Rex closes a prompt whose action stopped. The same text copied twice within a second or two counts once. When Rex reports a pane closed (`block_closed`), the watcher drops that pane's notes and record. If it wasn't running then, the next annotate action drops notes whose session no longer lists their pane; notes whose session can't be found (a destroyed session, or another server's) are kept. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone; A reload keeps its mode too. `cmd+shift+m` restarts it in the other mode, which also picks up a changed watcher or `debounce`.
+Config actions can't hear Rex events, so loading the config starts a small `rex do --all` watcher on the machine running your config. It hears every session, and on each selection (`selection_copied`) or program copy (`clipboard_written`, from Claude Code panes only: it asks Rex for the pane's foreground process and program status first) it reads the text at once (Rex keeps a large copy only a minute or so). Once no newer selection has come for `debounce` seconds (0.3 by default), it records the latest text for its pane: a triple click copies the word and then the line, and only the line counts. The same text copied twice within a second or two counts once. When Rex reports a pane closed (`block_closed`), the watcher drops that pane's notes and record. If it wasn't running then, the next annotate action drops notes whose session no longer lists their pane; notes whose session can't be found (a destroyed session, or another server's) are kept. It writes its process ID to `$XDG_STATE_HOME/rex-annotate-watch.pid`, and stops when that file is removed or names another process. A config load starts one only when none is running, so `rex config reload` and `rex config check` leave the running one alone. To restart it, for example after an update changes the watcher or after you change `debounce`, stop it and reload:
+
+```sh
+kill "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/rex-annotate-watch.pid")"
+rex config reload
+```
+
+Setting `watch = false` and reloading leaves a running watcher alone; stop it the same way. The old values `watch = "record"` and `watch = "ask"` (from when there was an ask mode, which opened the prompt on every selection) both mean `true`; `"ask"` also logs a warning.
 
 Keys pressed in a Rex app on another machine run that machine's copy of annotate, with `ctx.server` naming the host the session lives on. The notes, the records and the watcher belong to that host, so every annotate action looks `ctx.server` up in `rex hosts --json` (by label, id or endpoint) and runs itself there with a detached `rex -S <host> do <action> -s <session> -b <pane>`, then returns. Any arguments go to it as JSON on stdin (`--args -`), not on its command line, since they can hold selected text. The add key also sends the pressing machine's clipboard along, which the host uses only when it has no selection recorded. A name that matches no host runs where it was pressed, with a warning in the server log. Install annotate on both machines; the watcher only needs to run on the one that hosts the sessions.
 
