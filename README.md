@@ -4,7 +4,7 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, press `alt+shift+cmd+a`, and a prompt asks how you answer it: **yes**, **explain**, **no**, **change this**, **context**, or your own note, each with room for a few words more. Then send every answer back in a single paste.
+Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, press `cmd+shift+a`, and a prompt asks how you answer it: **yes**, **explain**, **no**, **change this**, **context**, or your own note, each with room for a few words more. Then send every answer back in a single paste.
 
 Say your agent replies:
 
@@ -17,7 +17,7 @@ Say your agent replies:
   Should I update the other 12 tests that use the same pattern?
 ```
 
-You select four sentences and answer each one. `cmd+shift+enter` pastes this into the agent's prompt:
+You select four sentences and answer each one. `alt+shift+cmd+a` pastes this into the agent's prompt:
 
 ```
 Annotations on the output above:
@@ -47,18 +47,18 @@ rex config reload
 
 | Key | Action |
 | --- | --- |
-| `alt+shift+cmd+a` or `cmd+shift+a` | Annotate the last selection |
+| `cmd+shift+a` | Annotate the last selection |
 | `cmd+shift+m` | Switch between record (the default) and ask, which opens the prompt on every selection |
-| `cmd+shift+enter` | Paste this pane's notes into it |
+| `alt+shift+cmd+a` | Paste this pane's notes into it |
 | (palette) | **Annotate: Copy Notes** copies this pane's notes to the clipboard (unbound: `cmd+shift+c` is Rex's copy mode) |
 | `cmd+shift+r` | **Annotate: Review Notes**: paste, copy, restore or clear this pane's notes, or pick one to edit, retype or delete |
 | (palette) | **Annotate: Restore Notes** brings back what the last paste, copy, clear or deletes in review took |
 
 Notes belong to the pane you selected them in. The count, review, paste and copy cover that pane's notes only, so answers to one agent never land in another's prompt. Closing a pane drops its notes for good; a conversation resumed in a new pane starts with none.
 
-**Select, then annotate:** selecting text opens nothing, so copying text to paste somewhere else works as it would without rex-annotate. Each selection is recorded for its pane a moment after you let go (0.3 s, so a double or triple click records the word or line it ends on, not each click). In a Claude Code pane running the annotate mod (a Claude Code status-line mod, not part of this repo), the status line shows `✎ “<start of the selection>” · ⌥⇧⌘A` for about 10 seconds; ignore it and it goes away.
+**Select, then annotate:** selecting text opens nothing, so copying text to paste somewhere else works as it would without rex-annotate. Each selection is recorded for its pane a moment after you let go (0.3 s, so a double or triple click records the word or line it ends on, not each click). In a Claude Code pane running the annotate mod (a Claude Code status-line mod, not part of this repo), the status line shows `✎ “<start of the selection>” · ⇧⌘A` for about 10 seconds; ignore it and it goes away.
 
-To answer the selection, press `alt+shift+cmd+a` (or `cmd+shift+a`). It opens the prompt for the focused pane's last selection, even if you have copied something else since; the clipboard is not read or changed. If the focused pane has no selection recorded, it takes the newest one from any pane, and the quote row says where it came from (`from “build” · 3 min ago · skip: save nothing`). With nothing recorded, it falls back to the text on the clipboard of the machine you pressed it on. With nothing there either, a one-row notice says there's nothing to annotate (Enter or Escape closes it), rather than the key doing nothing. Saving a note ends that selection's record; Escape keeps it, so you can come back to it.
+To answer the selection, press `cmd+shift+a`. It opens the prompt for the focused pane's last selection, even if you have copied something else since; the clipboard is not read or changed. If the focused pane has no selection recorded, it takes the newest one from any pane, and the quote row says where it came from (`from “build” · 3 min ago · skip: save nothing`). With nothing recorded, it falls back to the text on the clipboard of the machine you pressed it on. With nothing there either, a one-row notice says there's nothing to annotate (Enter or Escape closes it), rather than the key doing nothing. Saving a note ends that selection's record; Escape keeps it, so you can come back to it.
 
 The prompt's title counts this pane's notes so far (`Annotate · 3 noted here`). Its first row is the quote you're answering (`“Mock the auth server…”`, subtitle `skip: save nothing`): the palette always highlights the first row, so a stray Enter lands there and saves nothing. The five responses follow:
 
@@ -95,7 +95,7 @@ There is no side pane while you annotate. `cmd+shift+r` opens review, the one pl
 | Row | Does |
 | --- | --- |
 | `“<pane>”` (`close · or pick below`) | closes review; it's first so a stray Enter does nothing |
-| `paste 3 notes into “<pane>”` | pastes them, as `cmd+shift+enter` does, and closes review |
+| `paste 3 notes into “<pane>”` | pastes them, as `alt+shift+cmd+a` does, and closes review |
 | `copy 3 notes` | copies them, as Annotate: Copy Notes does, and closes review |
 | `restore 2 notes` | when something can be restored: brings it back, as Annotate: Restore Notes does |
 | `clear 3 notes` | takes all of them off the list; restore brings them back |
@@ -103,7 +103,7 @@ There is no side pane while you annotate. `cmd+shift+r` opens review, the one pl
 
 `edit the note` opens the note's text to rewrite; it keeps its quote and its place. `change type` lists the responses and opens the chosen one's field holding the words you added before, so `no — revert that` changed to `change this` becomes `change this: revert that`; a note you typed yourself keeps all its words as the added text. `delete` takes the note off; the notes you delete in one visit come back together with Restore Notes. Every row but paste and copy brings the list back with the change, and Escape anywhere goes back one step. Edits can't be restored.
 
-When you're done, pick the paste row after a save, or press `cmd+shift+enter` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Paste first checks that the pane's program has bracketed paste on (Claude Code and most shells do); without it each line would be sent as typed, so it pastes nothing and says why. Pasting or copying takes that pane's notes off the list; **Annotate: Restore Notes** in the palette, or review's restore row, brings them back, and also undoes a clear or the deletes in review. The pasted text stays where it was pasted.
+When you're done, pick the paste row after a save, or press `alt+shift+cmd+a` in the agent's pane. The text is pasted after a blank line, but not sent, so you can edit it first. Paste first checks that the pane's program has bracketed paste on (Claude Code and most shells do); without it each line would be sent as typed, so it pastes nothing and says why. Pasting or copying takes that pane's notes off the list; **Annotate: Restore Notes** in the palette, or review's restore row, brings them back, and also undoes a clear or the deletes in review. The pasted text stays where it was pasted.
 
 Every action is also in the command palette, under **Annotate**.
 
@@ -127,8 +127,7 @@ require("annotate").setup{
   keys = {
     mode = "cmd+shift+m",
     add = "cmd+shift+a",
-    last = "alt+shift+cmd+a", -- a second key for add; either can be false alone
-    paste = "cmd+shift+enter",
+    paste = "alt+shift+cmd+a",
     copy = false,
     review = "cmd+shift+r",
     undo = false,
@@ -178,7 +177,7 @@ Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your 
 - Every connected Rex app shows the prompt; answer it on any one.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine whose app took the key. Copy Notes writes the clipboard of the machine running the session's Rex server, so from another machine's app it lands on the session's host.
-- The status-line hint names `⌥⇧⌘A` whatever you bind; it appears only in Claude Code panes running the annotate mod.
+- The status-line hint names `⇧⌘A` whatever you bind; it appears only in Claude Code panes running the annotate mod.
 
 ## License
 

@@ -10,7 +10,7 @@
 --
 -- Select text in any pane (a program's own copy counts only in Claude Code)
 -- and it is recorded for that pane; nothing opens, so copying stays plain.
--- The add key (alt+shift+cmd+a or cmd+shift+a) opens a prompt for the
+-- The add key (cmd+shift+a) opens a prompt for the
 -- focused pane's last selection, else the newest of any pane, else the
 -- clipboard, and asks for a response: yes, explain, no, change this,
 -- context. In ask mode (the mode key) every selection opens it at once. Its first row is the quote itself, which saves
@@ -31,8 +31,7 @@ M.defaults = {
   keys = {
     mode = "cmd+shift+m",       -- switch between record and ask
     add = "cmd+shift+a",        -- annotate the last selection
-    last = "alt+shift+cmd+a",   -- the same, on a second key
-    paste = "cmd+shift+enter",  -- paste the focused pane's notes into it
+    paste = "alt+shift+cmd+a",  -- paste the focused pane's notes into it
     copy = false,               -- copy the focused pane's notes to the clipboard
     review = "cmd+shift+r",     -- review the focused pane's notes: paste, copy, edit, delete
     undo = false,               -- restore what the last paste, copy, clear or delete took
@@ -1101,8 +1100,7 @@ function M.setup(opts)
   end
 
   for name, key in pairs(keys) do
-    -- last is a second key for add, so either can be unbound alone
-    if key then rex.bind(key, "annotate_" .. (name == "last" and "add" or name)) end
+    if key then rex.bind(key, "annotate_" .. name) end
   end
 end
 

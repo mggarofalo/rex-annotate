@@ -267,17 +267,21 @@ eq("scripted quote reads no record", last_note().quote, "scripted")
 eq("scripted quote leaves records", last_file().b1.text, "recorded")
 os.remove(LASTF)
 
--- keys: last is a second key for add
+-- keys: add on cmd+shift+a, paste on alt+shift+cmd+a, cmd+shift+enter left to Rex
 for k in pairs(binds) do binds[k] = nil end
 M.setup{ watch = false }
 eq("key: cmd+shift+a", binds["cmd+shift+a"], "annotate_add")
 -- Rex warns at config load about a def field it doesn't know
 for name, def in pairs(actions) do eq(name .. ": no forward field reaches Rex", def.forward, nil) end
-eq("key: alt+shift+cmd+a", binds["alt+shift+cmd+a"], "annotate_add")
+eq("key: alt+shift+cmd+a pastes", binds["alt+shift+cmd+a"], "annotate_paste")
+eq("key: cmd+shift+enter left to Rex", binds["cmd+shift+enter"], nil)
+local n_binds = 0
+for _ in pairs(binds) do n_binds = n_binds + 1 end
+eq("key: one key per bound action", n_binds, 4)
 for k in pairs(binds) do binds[k] = nil end
 M.setup{ watch = false, keys = { add = false } }
 eq("key: add unbound", binds["cmd+shift+a"], nil)
-eq("key: alt chord stays", binds["alt+shift+cmd+a"], "annotate_add")
+eq("key: paste stays", binds["alt+shift+cmd+a"], "annotate_paste")
 M.setup{ watch = false }
 
 -- the mode key: restarts the watcher in the other mode, notes the mode,
