@@ -328,16 +328,20 @@ local function stop_watcher()
 end
 
 -- The server's PATH is minimal on macOS, so also try the app's own copy.
-local function rex_bin(override)
+function M.rex_bin(override)
   for _, bin in ipairs({ override or "rex",
     os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" }) do
-    -- rex.exec can raise for a program missing from PATH, rather than return not-ok.
-    local ran, r = pcall(rex.exec, { bin, "version" })
+    -- Rex logs a config warning when rex.exec raises for a missing program,
+    -- even under pcall, so sh looks for it first.
+    local found = rex.exec({ "/bin/sh", "-c", 'command -v "$1" >/dev/null', "sh", bin })
+    local ran, r = false, nil
+    if found and found.ok then ran, r = pcall(rex.exec, { bin, "version" }) end
     if ran and r and r.ok then return bin end
   end
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
+local rex_bin = M.rex_bin
 
 -- Keys pressed in the Rex app on another Mac run that Mac's copy of this
 -- plugin, with ctx.server naming the host the session lives on. The notes,
