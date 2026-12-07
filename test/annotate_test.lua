@@ -397,6 +397,26 @@ do
   reset()
 end
 
+-- rex_bin: a bare name missing from PATH is never run (Rex warns even when
+-- the raise is caught), and the app's copy is used instead
+do
+  local ran = {}
+  local saved_exec = rex.exec
+  rex.exec = setmetatable({ start = saved_exec.start }, { __call = function(_, a, o)
+    ran[#ran + 1] = table.concat(a, " ")
+    if a[1] == "/bin/sh" then return { ok = a[5] ~= "rex" and a[5]:find("Application Support", 1, true) == nil } end
+    if a[1] == "rex" then error("rex: executable file not found in PATH") end
+    return { ok = a[2] == "version" }
+  end })
+  local bin = M.rex_bin()
+  eq("rex_bin: falls back to the app's copy that exists", bin, "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+  local bare = false
+  for _, r in ipairs(ran) do bare = bare or r == "rex version" or r:find("Application Support/.* version$") ~= nil end
+  eq("rex_bin: missing programs not run", bare, false)
+  eq("rex_bin: an override on PATH is used", M.rex_bin("myrex"), "myrex")
+  rex.exec = saved_exec
+end
+
 -- typed text is a note as typed, never read as a type
 reset()
 add("q1", "b1", { text = "n revert that, not what I meant" })
