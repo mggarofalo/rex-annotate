@@ -28,13 +28,7 @@
 local M = {}
 
 M.defaults = {
-  keys = {
-    add = "cmd+shift+a",        -- annotate the last selection
-    paste = "alt+shift+cmd+a",  -- paste the focused pane's notes into it
-    copy = false,               -- copy the focused pane's notes to the clipboard
-    review = "cmd+shift+r",     -- review the focused pane's notes: paste, copy, edit, delete
-    undo = false,               -- restore what the last paste, copy, clear or delete took
-  },
+  -- keys: the platform's (P.keys below): cmd on macOS, ctrl on Windows
   -- label: the row's words (default: note). placeholder: the hint in the
   -- field that picking the row opens for more words. required: Enter on an
   -- empty field goes back to the rows instead of saving the bare note.
@@ -54,9 +48,24 @@ M.defaults = {
   debounce = 0.3,
 }
 
+-- A token no other watcher has: the time, a random number and this
+-- process's address for a fresh table.
+math.randomseed(os.time() + math.floor(os.clock() * 1e6))
+local function token()
+  return ("%d-%d-%s"):format(os.time(), math.random(1, 2 ^ 30), tostring({}):match("%x+$") or "")
+end
+
 -- What differs between platforms, in one place: where state lives, how a
 -- folder is made, the clipboard commands and where the rex binary may be.
 local P = {}
+
+P.keys = {
+  add = "cmd+shift+a",        -- annotate the last selection
+  paste = "alt+shift+cmd+a",  -- paste the focused pane's notes into it
+  copy = false,               -- copy the focused pane's notes to the clipboard
+  review = "cmd+shift+r",     -- review the focused pane's notes: paste, copy, edit, delete
+  undo = false,               -- restore what the last paste, copy, clear or delete took
+}
 
 -- The home folder. Windows has no HOME; without the USERPROFILE fallback
 -- the plugin fails at load and Rex drops the whole init.lua with it.
@@ -105,6 +114,15 @@ end
 -- for each program it can't find, so the platform's own tools stand in.
 local WIN = setmetatable({}, { __index = P })
 
+-- In Rex's keys cmd is the Windows key there, so Windows binds ctrl.
+WIN.keys = {
+  add = "ctrl+shift+a",       -- the Windows client's select-all key, taken over
+  paste = "ctrl+alt+shift+a",
+  copy = false,
+  review = "ctrl+shift+r",
+  undo = false,
+}
+
 -- cmd's mkdir makes the parents too, and fails harmlessly when dir exists.
 -- It reads a forward slash as a switch.
 function WIN.make_dir(dir) rex.exec({ "cmd", "/d", "/c", "mkdir", (dir:gsub("/", "\\")) }) end
@@ -115,13 +133,24 @@ local PS_UTF8 = "$u = New-Object System.Text.UTF8Encoding $false; "
 WIN.readers = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "[Console]::Out.Write((Get-Clipboard -Raw))" } }
 WIN.writers = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "Set-Clipboard -Value ([Console]::In.ReadToEnd())" } }
 
--- No mktemp: the state folder, under the user's profile, is already the
+-- No mktemp: a fresh name beside path, so the watcher and an action never
+-- share one. The state folder, under the user's profile, is already the
 -- user's alone.
-function WIN.temp_file(path) return path .. ".tmp" end
+function WIN.temp_file(path)
+  local tmp = path .. "." .. token() .. ".tmp"
+  local f = io.open(tmp, "wb")
+  if not f then return nil end
+  f:close()
+  return tmp
+end
 
--- Windows has no copy inside an app bundle to fall back on: rex has to be
--- on PATH there.
-function WIN.rex_candidates(_, override) return { override or "rex" } end
+-- rex on PATH, then the Windows app's copy, then the server package's.
+function WIN.rex_candidates(getenv, override)
+  local out = { override or "rex" }
+  if getenv("LOCALAPPDATA") then out[#out + 1] = getenv("LOCALAPPDATA") .. "\\Superlogical\\Rex\\rex.exe" end
+  if getenv("ProgramFiles") then out[#out + 1] = getenv("ProgramFiles") .. "\\Rex Server\\rex.exe" end
+  return out
+end
 
 -- where.exe for a bare name; a path is there when it opens.
 function WIN.has_program(bin)
@@ -134,14 +163,11 @@ function WIN.has_program(bin)
   return found and found.ok or false
 end
 
--- The watcher needs no shell or ps any more, but until it is tried there,
--- Windows starts none: the add key reads the clipboard instead.
-WIN.watcher = false
-
 M.platforms = { unix = P, windows = WIN }
 M.windows = os.getenv("OS") == "Windows_NT"
 if M.windows then P = WIN end
 M.platform = P
+M.defaults.keys = P.keys
 
 -- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
 local DIR = P.state_dir(os.getenv)
@@ -192,11 +218,15 @@ function M.forget(block_id)
   return changed
 end
 
+-- The first command that succeeds, else nil and the last one's complaint.
 local function first_ok(cmds, opts)
+  local why
   for _, argv in ipairs(cmds) do
-    local r = rex.exec(argv, opts)
+    local r, err = rex.exec(argv, opts)
     if r and r.ok then return r end
+    why = r and (r.stderr:match("[^\r\n]*%S[^\r\n]*") or ("exit " .. tostring(r.code))) or err
   end
+  return nil, why
 end
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -247,7 +277,8 @@ function M.record(block_id, session_id, text, now)
   if not block_id then return end
   now = now or os.time()
   local t = M.records(now)
-  t[block_id] = { text = text, session_id = session_id, at = now }
+  -- a Windows program's copy can end its lines with \r\n
+  t[block_id] = { text = (text:gsub("\r\n", "\n")), session_id = session_id, at = now }
   save_records(t)
 end
 
@@ -351,13 +382,6 @@ rex.on("block_closed", function(_, ev)
 end)
 ]==]
 
--- A token no other watcher has: the time, a random number and this
--- process's address for a fresh table.
-math.randomseed(os.time() + math.floor(os.clock() * 1e6))
-local function token()
-  return ("%d-%d-%s"):format(os.time(), math.random(1, 2 ^ 30), tostring({}):match("%x+$") or "")
-end
-
 -- The first rex binary that runs.
 function M.rex_bin(override)
   for _, bin in ipairs(P.rex_candidates(os.getenv, override)) do
@@ -444,7 +468,11 @@ function M.pane_kind(call, session_id, block_id)
   local ok, r = pcall(call, TERMINAL, "process", p)
   local fg = ok and type(r) == "table" and r.foreground
   if type(fg) ~= "table" then return nil end
-  local function base(s) return type(s) == "string" and s:match("([^/]+)$") or nil end
+  -- C:\...\claude.exe on Windows, where case doesn't count
+  local function base(s)
+    local b = type(s) == "string" and s:match("([^/\\]+)$")
+    return b and (b:lower():gsub("%.exe$", "")) or nil
+  end
   if base(fg.argv0) == "claude" or base(fg.invoked_path) == "claude" then return "claude" end
   local ok2, st = pcall(call, TERMINAL, "program_status", p)
   if not (ok2 and type(st) == "table" and type(st.records) == "table") then return nil end
@@ -712,8 +740,9 @@ function M.setup(opts)
     local s = sweep(ctx)
     local mine, rest = of_pane(s.notes, block_id, true)
     if #mine == 0 then return 0 end
-    if not first_ok(P.writers, { stdin = M.format(mine) }) then
-      error("annotate: couldn't write the clipboard")
+    local ok, why = first_ok(P.writers, { stdin = M.format(mine) })
+    if not ok then
+      error("annotate: couldn't write the clipboard" .. (why and (": " .. why) or ""), 0)
     end
     take(mine, rest)
     return #mine
@@ -1104,9 +1133,7 @@ function M.setup(opts)
   -- the new token and stops within a couple of seconds, recording nothing
   -- meanwhile), so a reload runs a changed WATCHER or debounce. watch false
   -- removes the owner file, which stops the one running.
-  if watch and P.watcher == false then
-    rex.log("info", "annotate: no selection watcher on Windows; the add key uses the clipboard")
-  elseif watch then
+  if watch then
     local ok, err = pcall(start_watcher)
     if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
   else

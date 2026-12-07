@@ -53,6 +53,8 @@ rex config reload
 | `cmd+shift+r` | **Annotate: Review Notes**: paste, copy, restore or clear this pane's notes, or pick one to edit, retype or delete |
 | (palette) | **Annotate: Restore Notes** brings back what the last paste, copy, clear or deletes in review took |
 
+On Windows the keys use `ctrl` where macOS uses `cmd` (in Rex's keys, `cmd` is the Windows key there): `ctrl+shift+a` adds, `ctrl+alt+shift+a` pastes and `ctrl+shift+r` reviews. `ctrl+shift+a` is the Rex Windows client's own select-all key, which annotate takes over; bind `add` elsewhere to keep it. See [Windows](#windows).
+
 Notes belong to the pane you selected them in. The count, review, paste and copy cover that pane's notes only, so answers to one agent never land in another's prompt. Closing a pane drops its notes for good; a conversation resumed in a new pane starts with none.
 
 **Select, then annotate:** selecting text opens nothing, so copying text to paste somewhere else works as it would without rex-annotate. Each selection is recorded for its pane a moment after you let go (0.3 s, so a double or triple click records the word or line it ends on, not each click). In a Claude Code pane running the annotate mod (a Claude Code status-line mod, not part of this repo), the status line shows `✎ “<start of the selection>” · ⇧⌘A` for about 10 seconds; ignore it and it goes away.
@@ -117,7 +119,7 @@ require("annotate").setup{
 }
 ```
 
-The defaults:
+The defaults (macOS; on Windows the keys are `ctrl+shift+a`, `ctrl+alt+shift+a` and `ctrl+shift+r`):
 
 ```lua
 require("annotate").setup{
@@ -159,6 +161,19 @@ Config actions can't hear Rex events, so loading the config starts a small `rex 
 
 Keys pressed in a Rex app on another machine run that machine's copy of annotate, with `ctx.server` naming the host the session lives on. The notes, the records and the watcher belong to that host, so every annotate action looks `ctx.server` up in `rex hosts --json` (by label, id or endpoint) and runs itself there with a detached `rex -S <host> do <action> -s <session> -b <pane>`, then returns. Any arguments go to it as JSON on stdin (`--args -`), not on its command line, since they can hold selected text. The add key also sends the pressing machine's clipboard along, which the host uses only when it has no selection recorded. A name that matches no host runs where it was pressed, with a warning in the server log. Install annotate on both machines; the watcher only needs to run on the one that hosts the sessions.
 
+## Windows
+
+Rex reads its config from `%APPDATA%\rex\init.lua` on Windows; load annotate there the same way. annotate tells Windows apart by `OS=Windows_NT` and then:
+
+- binds `ctrl` keys instead of `cmd` (above);
+- keeps its files in `%USERPROFILE%\.local\state` when `HOME` and `XDG_STATE_HOME` are unset;
+- makes that folder with `cmd /c mkdir`, and writes each file through a temp file of its own (the watcher and an action can write at once), which it then renames into place;
+- uses Windows PowerShell's `Get-Clipboard` and `Set-Clipboard`, as UTF-8;
+- finds `rex` with `where.exe`, then at `%LOCALAPPDATA%\Superlogical\Rex\rex.exe` (the Windows app) and `%ProgramFiles%\Rex Server\rex.exe` (the server package);
+- counts `claude.exe` as Claude Code.
+
+The selection watcher runs there as everywhere: it needs no shell, `ps` or `kill` (see [How it works](#how-it-works)).
+
 ## Test
 
 ```sh
@@ -173,7 +188,7 @@ Prompts, the paste and the watcher's calls are stubbed, so nothing reaches your 
 - Every connected Rex app shows the prompt; answer it on any one.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - With no selection recorded, the add key reads the clipboard with `pbpaste`, `wl-paste`, `xclip` or, on Windows, PowerShell's `Get-Clipboard` on the machine whose app took the key. Copy Notes writes the clipboard of the machine running the session's Rex server, so from another machine's app it lands on the session's host.
-- On Windows no selection watcher is started yet, so the add key always takes the clipboard. Loading the config logs that once, at info level. `rex` has to be on the server's `PATH` there.
+- On Windows, Rex's terminals were refused the clipboard ("Access is denied") in Rex 1.0.2-preview, so the clipboard fallback and Copy Notes may fail there; Copy Notes says why. Selections, notes, review and paste don't use the clipboard.
 - The status-line hint names `⇧⌘A` whatever you bind; it appears only in Claude Code panes running the annotate mod.
 
 ## License
