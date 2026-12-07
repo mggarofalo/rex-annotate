@@ -695,7 +695,7 @@ function M.setup(opts)
     local mine, rest = of_pane(s.notes, block_id, true)
     if #mine == 0 then return 0 end
     if not first_ok(WRITERS, { stdin = M.format(mine) }) then
-      error("annotate: no clipboard tool found")
+      error("annotate: couldn't write the clipboard")
     end
     take(mine, rest)
     return #mine
