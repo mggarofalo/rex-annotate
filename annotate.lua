@@ -364,13 +364,16 @@ function M.host_for(name, hosts)
   end
 end
 
--- The `rex do` that runs action `name` on host, for ctx's pane, with args.
+-- The `rex do` that runs action `name` on host, for ctx's pane, with args,
+-- and the stdin to start it with: args go as JSON on stdin, not in argv,
+-- since they can hold selected or copied text and ps shows argv.
 function M.forward_argv(bin, host, name, ctx, args)
   local argv = { bin, "-S", host, "do", name }
   if ctx.session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = ctx.session_id end
   if ctx.block_id then argv[#argv + 1] = "-b"; argv[#argv + 1] = ctx.block_id end
-  if args and next(args) then argv[#argv + 1] = "--args"; argv[#argv + 1] = rex.json.encode(args) end
-  return argv
+  if not (args and next(args)) then return argv end
+  argv[#argv + 1] = "--args"; argv[#argv + 1] = "-"
+  return argv, rex.json.encode(args)
 end
 
 -- One annotation per block: the quoted text, then the verdict.
@@ -614,15 +617,19 @@ function M.setup(opts)
   -- Rex kills a handler's undetached child when it returns; it waits there
   -- for any prompt the action opens. A ctx.server that names no host runs
   -- here, logged, so a name this was never seen with can't break local keys.
+  -- def.forward(args), when set, returns the args to send, adding what only
+  -- this machine has.
   local function action(def)
-    local run = def.run
+    local run, forward = def.run, def.forward
     def.run = function(ctx, args)
       if ctx.server ~= nil then
         local bin = rex_bin(opts.rex)
         local r = rex.exec({ bin, "hosts", "--json" })
         local host = r and r.ok and M.host_for(ctx.server, rex.json.decode(r.stdout))
         if host then
-          assert(rex.exec.start(M.forward_argv(bin, host, def.name, ctx, args), { detach = true }))
+          if forward then args = forward(args or {}) end
+          local argv, stdin = M.forward_argv(bin, host, def.name, ctx, args)
+          assert(rex.exec.start(argv, { detach = true, stdin = stdin }))
           return { forwarded = host }
         end
         rex.log("warn", "annotate: no host in `rex hosts` matches ctx.server "
@@ -770,19 +777,27 @@ function M.setup(opts)
     end
   end
 
+  -- A one-row prompt that tells the person why a key did nothing, closed by
+  -- Enter or Escape. A key that ran on another Mac has no other way to say.
+  local function notice(title, subtitle)
+    rex.ui.pick{ title = title, items = { { id = "ok", title = title, subtitle = subtitle } } }
+  end
+
   -- One pane's notes (and notes with no pane), as a single-choice list. A
   -- header row first, which closes review: the palette highlights the first
   -- row, so a stray Enter lands there and pastes nothing. Then paste, copy,
   -- restore and clear, then one row per note. Every row but paste and copy
-  -- opens the list again. Returns "done" after a paste or a copy; nil when
-  -- closed (header, Escape) or when there is nothing to show.
+  -- opens the list again. Returns "done" after a paste or a copy, "empty"
+  -- when there was nothing to show, nil when closed (header, Escape).
   -- target: the pane, { session_id, block_id }.
   local function review(ctx, target)
     local deleted = {} -- this visit's deletes: one restorable batch
+    local first = true
     while true do
       local s = sweep(ctx)
       local mine, rest = of_pane(s.notes, target.block_id, true)
-      if #mine == 0 and #s.last == 0 then return end
+      if #mine == 0 and #s.last == 0 then return first and "empty" or nil end
+      first = false
       local n = #of_pane(s.notes, target.block_id)
       local name = pane_name(ctx, target)
       local items = { { id = "close", title = name and ("“" .. name .. "”") or "this pane",
@@ -929,8 +944,10 @@ function M.setup(opts)
 
   -- What the add key annotates, with no quote given: the focused pane's
   -- last selection, else the newest of any pane (origin names it), else the
-  -- clipboard. Returns the quote, its source pane and the origin words.
-  local function last_selection(ctx, focus)
+  -- clipboard: clip when given (read on the Mac the key was pressed on),
+  -- else this machine's. Returns the quote, its source pane and the origin
+  -- words.
+  local function last_selection(ctx, focus, clip)
     local r, id = M.last_selection(focus.block_id)
     if r and trim(r.text) ~= "" then
       local src = { session_id = r.session_id, block_id = id }
@@ -941,6 +958,7 @@ function M.setup(opts)
       end
       return r.text, src, origin
     end
+    if clip then return clip, focus end
     local c = first_ok(READERS)
     return c and c.stdout or "", focus
   end
@@ -950,18 +968,29 @@ function M.setup(opts)
     title = "Annotate: Add Note to Last Selection",
     description = "The focused pane's last selection, else the newest from any pane, else the clipboard.",
     category = "Annotate",
-    args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?" },
+    args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?",
+      clipboard = "string?" },
+    -- pressed on another Mac: the clipboard to fall back on is that Mac's
+    forward = function(args)
+      if args.quote then return args end
+      local out = {}
+      for k, v in pairs(args) do out[k] = v end
+      local c = first_ok(READERS)
+      out.clipboard = c and c.stdout or nil
+      return out
+    end,
     run = function(ctx, args)
       -- a given quote (the watcher, a script) names its own pane; otherwise
       -- the last selection does, or the focused pane for clipboard text
       local quote, src, origin = args.quote, { session_id = args.session_id, block_id = args.block_id }, nil
       if not quote then
         quote, src, origin = last_selection(ctx,
-          { session_id = args.session_id or ctx.session_id, block_id = args.block_id or ctx.block_id })
+          { session_id = args.session_id or ctx.session_id, block_id = args.block_id or ctx.block_id },
+          args.clipboard)
       end
       quote = trim(quote)
       if quote == "" then
-        rex.log("warn", "annotate: nothing selected and the clipboard is empty")
+        notice("annotate: nothing to annotate", "select text in a pane first, then press the add key")
         return
       end
       src = { session_id = nonempty(src.session_id), block_id = nonempty(src.block_id) }
@@ -1012,7 +1041,9 @@ function M.setup(opts)
     description = "This pane's notes: paste, copy, restore, clear, or pick one to edit, retype or delete.",
     category = "Annotate",
     run = function(ctx)
-      review(ctx, { session_id = ctx.session_id, block_id = ctx.block_id })
+      if review(ctx, { session_id = ctx.session_id, block_id = ctx.block_id }) == "empty" then
+        notice("annotate: no notes in this pane", "select text, then press the add key to note it")
+      end
     end,
   }
 
@@ -1051,8 +1082,8 @@ function M.setup(opts)
       local ok, err = pcall(M.note_mode, mode)
       if not ok then rex.log("warn", "annotate: mode not noted: " .. tostring(err)) end
       if M.pane_kind(rex.block.call, ctx.session_id, ctx.block_id) ~= "claude" then
-        rex.ui.pick{ title = "annotate: " .. mode, items = { { id = "ok", title = "annotate: " .. mode,
-          subtitle = mode == "ask" and "every selection opens the prompt" or "selections wait for the add key" } } }
+        notice("annotate: " .. mode,
+          mode == "ask" and "every selection opens the prompt" or "selections wait for the add key")
       end
       return { mode = mode }
     end,
