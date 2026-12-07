@@ -55,7 +55,10 @@ M.defaults = {
 }
 
 -- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
-local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+-- Windows has no HOME; without this fallback the plugin fails at load and Rex
+-- drops the whole init.lua with it.
+local HOME = os.getenv("HOME") or os.getenv("USERPROFILE") or ""
+local DIR = os.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")
 local STATE = DIR .. "/rex-annotate.json"
 
 -- { notes = [...], last = [...] }: last is what the latest paste, copy or
@@ -289,7 +292,7 @@ end
 -- The server's PATH is minimal on macOS, so also try the app's own copy.
 function M.rex_bin(override)
   for _, bin in ipairs({ override or "rex",
-    os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+    HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" }) do
     -- Rex logs a config warning when rex.exec raises for a missing program,
     -- even under pcall, so sh looks for it first.
