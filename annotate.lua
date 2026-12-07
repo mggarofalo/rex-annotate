@@ -61,6 +61,20 @@ local HOME = os.getenv("HOME") or os.getenv("USERPROFILE") or ""
 local DIR = os.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")
 local STATE = DIR .. "/rex-annotate.json"
 
+-- Windows has no sh, mkdir -p, mktemp or ps, and Rex logs a config warning
+-- for each program it can't find, so the platform's own tools stand in.
+local WINDOWS = os.getenv("OS") == "Windows_NT"
+
+-- Creates DIR and its parents. cmd's mkdir makes the parents too, and fails
+-- harmlessly when DIR exists.
+local function make_dir()
+  if WINDOWS then
+    rex.exec({ "cmd", "/d", "/c", "mkdir", (DIR:gsub("/", "\\")) })
+  else
+    rex.exec({ "mkdir", "-p", DIR })
+  end
+end
+
 -- { notes = [...], last = [...] }: last is what the latest paste, copy or
 -- drop took away, for annotate_undo. Older versions kept a bare notes array.
 local function load()
@@ -76,7 +90,7 @@ end
 local function list_json(items) return #items == 0 and "[]" or rex.json.encode(items) end
 
 local function save(s)
-  rex.exec({ "mkdir", "-p", DIR })
+  make_dir()
   local f = assert(io.open(STATE, "w"))
   f:write('{"notes":', list_json(s.notes), ',"last":', list_json(s.last), "}")
   f:close()
@@ -108,8 +122,17 @@ end
 
 -- ponytail: clipboard runs where the Rex server runs, so this is local-server
 -- only. A remote server would need the selection_copied event instead.
-local READERS = { { "pbpaste" }, { "wl-paste", "-n" }, { "xclip", "-o", "-selection", "clipboard" } }
-local WRITERS = { { "pbcopy" }, { "wl-copy" }, { "xclip", "-selection", "clipboard" } }
+-- PowerShell's pipes default to the OEM code page; set both ends to UTF-8.
+local PS_UTF8 = "$u = New-Object System.Text.UTF8Encoding $false; "
+  .. "[Console]::InputEncoding = $u; [Console]::OutputEncoding = $u; "
+local READERS, WRITERS
+if WINDOWS then
+  READERS = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "[Console]::Out.Write((Get-Clipboard -Raw))" } }
+  WRITERS = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "Set-Clipboard -Value ([Console]::In.ReadToEnd())" } }
+else
+  READERS = { { "pbpaste" }, { "wl-paste", "-n" }, { "xclip", "-o", "-selection", "clipboard" } }
+  WRITERS = { { "pbcopy" }, { "wl-copy" }, { "xclip", "-selection", "clipboard" } }
+end
 
 local function first_ok(cmds, opts)
   for _, argv in ipairs(cmds) do
@@ -122,11 +145,15 @@ local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
 -- Writes text to path through a temp file that mktemp creates 0600, then
 -- renames it into place, so a reader never sees half a file and only the
--- owner can read it.
+-- owner can read it. Windows has no mktemp; DIR, under the user's profile,
+-- is already the user's alone there.
 local function write_private(path, text)
-  rex.exec({ "mkdir", "-p", DIR })
-  local r = rex.exec({ "mktemp", path .. ".XXXXXX" })
-  local tmp = assert(r and r.ok and r.stdout:gsub("%s+$", ""), "annotate: can't make a temp file in " .. DIR)
+  make_dir()
+  local tmp = path .. ".tmp"
+  if not WINDOWS then
+    local r = rex.exec({ "mktemp", path .. ".XXXXXX" })
+    tmp = assert(r and r.ok and r.stdout:gsub("%s+$", ""), "annotate: can't make a temp file in " .. DIR)
+  end
   local f = assert(io.open(tmp, "w"))
   f:write(text)
   f:close()
@@ -289,16 +316,35 @@ local function watcher_pid()
   if r and r.ok and r.stdout:find(MARK, 1, true) then return pid end
 end
 
--- The server's PATH is minimal on macOS, so also try the app's own copy.
-function M.rex_bin(override)
-  for _, bin in ipairs({ override or "rex",
-    HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
-    "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" }) do
-    -- Rex logs a config warning when rex.exec raises for a missing program,
-    -- even under pcall, so sh looks for it first.
+-- Whether bin is a program rex.exec can start. Rex logs a config warning
+-- when rex.exec raises for a missing program, even under pcall, so this
+-- looks first: sh's command -v, or on Windows where.exe for a bare name and
+-- the file itself for a path.
+local function runnable(bin)
+  if not WINDOWS then
     local found = rex.exec({ "/bin/sh", "-c", 'command -v "$1" >/dev/null', "sh", bin })
+    return found and found.ok
+  end
+  if bin:find("[/\\]") then
+    local f = io.open(bin, "rb")
+    if f then f:close() end
+    return f ~= nil
+  end
+  local found = rex.exec({ "where.exe", "/q", bin })
+  return found and found.ok
+end
+
+-- The server's PATH is minimal on macOS, so also try the app's own copy.
+-- Windows has no such copy to fall back on: rex has to be on PATH there.
+function M.rex_bin(override)
+  local candidates = { override or "rex" }
+  if not WINDOWS then
+    candidates[2] = HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    candidates[3] = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+  end
+  for _, bin in ipairs(candidates) do
     local ran, r = false, nil
-    if found and found.ok then ran, r = pcall(rex.exec, { bin, "version" }) end
+    if runnable(bin) then ran, r = pcall(rex.exec, { bin, "version" }) end
     if ran and r and r.ok then return bin end
   end
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
@@ -649,7 +695,7 @@ function M.setup(opts)
     local mine, rest = of_pane(s.notes, block_id, true)
     if #mine == 0 then return 0 end
     if not first_ok(WRITERS, { stdin = M.format(mine) }) then
-      error("annotate: no clipboard tool found")
+      error("annotate: couldn't write the clipboard")
     end
     take(mine, rest)
     return #mine
@@ -1032,7 +1078,7 @@ function M.setup(opts)
   local function start_watcher()
     local bin = rex_bin(opts.rex)
     local argv = { bin, "do", "--all", "-e", WATCHER:format(PIDFILE, MODULE, tostring(debounce)) }
-    rex.exec({ "mkdir", "-p", DIR })
+    make_dir()
     assert(rex.exec.start(argv, { detach = true }))
   end
 
@@ -1041,7 +1087,11 @@ function M.setup(opts)
   -- and `rex config check`, which also runs this, can't stop a working one.
   -- To run a changed WATCHER or debounce, kill the pid in PIDFILE, then
   -- reload.
-  if watch and not watcher_pid() then
+  -- Not on Windows: the watcher finds its own pid with sh and its live
+  -- copy with ps. The add key uses the clipboard there instead.
+  if watch and WINDOWS then
+    rex.log("info", "annotate: no selection watcher on Windows; the add key uses the clipboard")
+  elseif watch and not watcher_pid() then
     local ok, err = pcall(start_watcher)
     if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
   end
