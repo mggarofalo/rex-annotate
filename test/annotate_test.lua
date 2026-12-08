@@ -169,6 +169,8 @@ eq("claude: no foreground", M.claude_pane(pane({})), true)
 eq("claude: status unknown", M.claude_pane(pane(fg("vim", "/usr/bin/vim"), "error")), true)
 -- pane_kind: the same check, with unknown kept apart
 eq("kind: claude", M.pane_kind(pane(fg("claude", "/bin/sh"))), "claude")
+eq("kind: claude.exe on Windows", M.pane_kind(pane(fg("C:\\Users\\u\\.local\\bin\\claude.exe", "C:\\Users\\u\\.local\\bin\\claude.exe"))), "claude")
+eq("kind: CLAUDE.EXE", M.pane_kind(pane(fg("CLAUDE.EXE", nil))), "claude")
 eq("kind: vim", M.pane_kind(pane(fg("vim", "/usr/bin/vim"))), "other")
 eq("kind: process fails", M.pane_kind(pane("error")), nil)
 eq("kind: status unknown", M.pane_kind(pane(fg("vim", "/usr/bin/vim"), "error")), nil)
@@ -189,6 +191,8 @@ eq("records: written", last_file().b1.text, "first")
 eq("records: session and time", last_file().b1.session_id .. "|" .. last_file().b1.at, "s1|1000")
 local mode = real_exec({ "stat", "-f", "%Lp", LASTF }).stdout:gsub("%s", "")
 eq("records: file mode 0600", mode, "600")
+M.record("b1", "s1", "line one\r\nline two", 1001)
+eq("records: CRLF kept as LF", last_file().b1.text, "line one\nline two")
 M.record("b1", "s1", "second", 1001)
 eq("records: one per pane, replaced", last_file().b1.text, "second")
 M.record("b2", "s1", "other", 1002)
@@ -401,6 +405,74 @@ do
   eq("local: nothing forwarded", #starts, n)
   rex.exec, rex.log = saved_exec, saved_log
   reset()
+end
+
+-- Windows: the platform table, tried here on the Mac
+do
+  local W = M.platforms.windows
+  local function env(t) return function(k) return t[k] end end
+  eq("win: state dir under USERPROFILE", W.state_dir(env{ USERPROFILE = "C:\\Users\\u" }), "C:\\Users\\u/.local/state")
+  eq("win: XDG_STATE_HOME wins", W.state_dir(env{ XDG_STATE_HOME = "D:/s", USERPROFILE = "C:\\x" }), "D:/s")
+  eq("mac: state dir", M.platforms.unix.state_dir(env{ HOME = "/Users/u" }), "/Users/u/.local/state")
+  eq("win: keys use ctrl", W.keys.add .. " " .. W.keys.review .. " " .. W.keys.paste,
+    "ctrl+shift+a ctrl+shift+r ctrl+alt+shift+a")
+  eq("mac: keys use cmd", M.platforms.unix.keys.add, "cmd+shift+a")
+  eq("win: clipboard through powershell", W.readers[1][1] .. " " .. W.writers[1][1], "powershell powershell")
+  local c = W.rex_candidates(env{ LOCALAPPDATA = "C:\\L", ProgramFiles = "C:\\P" })
+  eq("win: rex candidates", table.concat(c, "|"), "rex|C:\\L\\Superlogical\\Rex\\rex.exe|C:\\P\\Rex Server\\rex.exe")
+  eq("win: override first", W.rex_candidates(env{}, "x")[1], "x")
+  local ran = {}
+  local saved_exec = rex.exec
+  rex.exec = setmetatable({ start = saved_exec.start }, { __call = function(_, a)
+    ran[#ran + 1] = table.concat(a, " ")
+    if a[1] == "where.exe" then return { ok = a[3] == "rex" } end
+    return { ok = true }
+  end })
+  eq("win: where.exe finds rex", W.has_program("rex"), true)
+  eq("win: where.exe misses", W.has_program("nope"), false)
+  eq("win: a missing path", W.has_program("C:\\no\\rex.exe"), false)
+  eq("win: a path that opens", W.has_program("./annotate.lua"), true)
+  W.make_dir("C:/Users/u/.local/state")
+  eq("win: mkdir through cmd, backslashes", ran[#ran], "cmd /d /c mkdir C:\\Users\\u\\.local\\state")
+  eq("win: no sh anywhere", table.concat(ran, "\n"):find("sh ", 1, true), nil)
+  rex.exec = saved_exec
+  -- each write gets its own temp file
+  local target = STATE .. "/win-replace.json"
+  local f = io.open(target, "w"); f:write("old"); f:close()
+  local tmp, tmp2 = W.temp_file(target), W.temp_file(target)
+  eq("win: temp file beside the target", tmp and tmp:sub(1, #target + 1), target .. ".")
+  eq("win: each temp file its own", tmp ~= tmp2, true)
+  os.remove(tmp2)
+  os.remove(tmp)
+  os.remove(target)
+end
+
+-- loading on Windows (OS=Windows_NT): ctrl keys are bound, and the watcher starts
+do
+  local saved_getenv = os.getenv
+  os.getenv = function(k) if k == "OS" then return "Windows_NT" end return saved_getenv(k) end
+  local MW = dofile("annotate.lua")
+  os.getenv = saved_getenv
+  eq("win load: windows", MW.windows, true)
+  eq("win load: default keys", MW.defaults.keys.add, "ctrl+shift+a")
+  for k in pairs(binds) do binds[k] = nil end
+  MW.setup{ watch = false }
+  eq("win load: add on ctrl+shift+a", binds["ctrl+shift+a"], "annotate_add")
+  eq("win load: review on ctrl+shift+r", binds["ctrl+shift+r"], "annotate_review")
+  eq("win load: paste on ctrl+alt+shift+a", binds["ctrl+alt+shift+a"], "annotate_paste")
+  eq("win load: no cmd key", binds["cmd+shift+a"], nil)
+  local starts = {}
+  local saved_exec = rex.exec
+  rex.exec = setmetatable({ start = function(a, o) starts[#starts + 1] = a; return {} end }, { __call = function(_, a)
+    if a[1] == "where.exe" or a[2] == "version" then return { ok = true } end
+    return { ok = true }
+  end })
+  MW.setup{}
+  rex.exec = saved_exec
+  eq("win load: the watcher starts", #starts, 1)
+  for k in pairs(binds) do binds[k] = nil end
+  M.setup{ watch = false }
+  eq("mac load: still cmd", binds["cmd+shift+a"], "annotate_add")
 end
 
 -- rex_bin: a bare name missing from PATH is never run (Rex warns even when
