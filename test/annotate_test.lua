@@ -287,36 +287,40 @@ eq("no shift+cmd+m binding", binds["cmd+shift+m"], nil)
 eq("no mode file", src:find("rex-annotate-mode", 1, true), nil)
 
 -- config load: watch true (the default) starts the watcher, false doesn't,
--- and a running one is kept
+-- and each load starts a new one, with its own token, to replace the old
 do
   local PIDF = STATE .. "/rex-annotate-watch.pid"
-  local starts, running = {}, false
+  local starts = {}
   local saved_exec, saved_log = rex.exec, rex.log
   local logs = {}
   rex.log = function(level, msg) logs[#logs + 1] = level .. " " .. msg end
   rex.exec = setmetatable({ start = function(argv, o) starts[#starts + 1] = { argv = argv, opts = o }; return {} end },
     { __call = function(_, argv, o)
-      if argv[1] == "ps" then
-        if not running then return { ok = false, stdout = "" } end
-        return { ok = true, stdout = 'rex do --all -e local PIDFILE, MODULE, DEBOUNCE = "p", "m", 0.3 -- rex-annotate watcher\n' }
-      end
+      if argv[1] == "ps" or argv[1] == "kill" then error("annotate ran " .. argv[1]) end
       if argv[2] == "version" then return { ok = true } end
       return saved_exec(argv, o)
     end })
-  local function load_with(watch, is_running)
-    os.remove(PIDF); running = is_running
-    if is_running then local f = io.open(PIDF, "w"); f:write("4242\n"); f:close() end
+  local function load_with(watch)
     local n = #starts
     M.setup{ watch = watch }
     return #starts > n and "started" or "none"
   end
+  local function script(i) return starts[i].argv[#starts[i].argv] end
   eq("watch default starts the watcher", load_with(nil), "started")
   eq("watcher started detached", starts[#starts].opts.detach, true)
-  eq("watcher script has no mode", starts[#starts].argv[#starts[#starts].argv]:find("MODE", 1, true), nil)
-  eq("watcher script starts with a local, not a hyphen", starts[#starts].argv[#starts[#starts].argv]:match("^local "), "local ")
+  eq("watcher script has no mode", script(#starts):find("MODE", 1, true), nil)
+  eq("watcher script starts with a local, not a hyphen", script(#starts):match("^local "), "local ")
+  eq("watcher script runs no shell", script(#starts):find('"sh"', 1, true), nil)
   eq("watch true starts the watcher", load_with(true), "started")
   eq("watch false starts none", load_with(false), "none")
-  eq("reload keeps a running watcher", load_with(true, true), "none")
+  local f0 = io.open(PIDF, "w"); f0:write("T0\n"); f0:close()
+  M.setup{ watch = false }
+  eq("watch false stops the running one", io.open(PIDF), nil)
+  local f = io.open(PIDF, "w"); f:write("4242\n"); f:close()
+  eq("reload replaces a running watcher", load_with(true), "started")
+  local tok = function(i) return script(i):match('^local [^\n]-, "([^"]+)" %-%- rex%-annotate watcher') end
+  eq("watcher gets a token", tok(#starts) ~= nil, true)
+  eq("each watcher gets its own token", tok(#starts) ~= tok(#starts - 1), true)
   eq("old string record still records", load_with("record"), "started")
   local nlogs = #logs
   eq("old string ask records", load_with("ask"), "started")
@@ -877,7 +881,7 @@ eq("legacy array migrates", #state().notes, 2)
 -- the watcher: reads the quote at once, records only the latest selection
 -- once it settles, opens nothing, and forgets closed panes
 local wsrc = src:match("local WATCHER = %[==%[\n(.-)%]==%]")
-local w = wsrc:format(STATE .. "/w.pid", "annotate.lua", "0.3")
+local w = wsrc:format(STATE .. "/w.pid", "annotate.lua", "0.3", "T1")
 local handlers, started, killed = {}, {}, 0
 local real_on, real_every, real_after, real_start = rex.on, rex.every, rex.after, rex.exec.start
 rex.on = function(name, fn) handlers[name] = fn end
@@ -942,6 +946,13 @@ os.rename(STATE .. "/w.pid", STATE .. "/w.pid.off")
 settle()
 os.rename(STATE .. "/w.pid.off", STATE .. "/w.pid")
 eq("stopped watcher: pending selection records nothing", last_file().B.text, "twice")
+eq("watcher wrote its token", io.open(STATE .. "/w.pid"):read("*l"), "T1")
+-- a newer watcher's token: this one is replaced and records nothing
+handlers["terminal.selection_copied"]({ session_id = "S", block_id = "B" }, { text = "after" })
+local wf = io.open(STATE .. "/w.pid", "w"); wf:write("T2\n"); wf:close()
+settle()
+eq("replaced watcher: pending selection records nothing", last_file().B.text, "twice")
+wf = io.open(STATE .. "/w.pid", "w"); wf:write("T1\n"); wf:close()
 -- a program's copy in a vim pane reads nothing; Rex's selection there counts
 local before_read = read_calls
 handlers["terminal.clipboard_written"]({ session_id = "S", block_id = "V" }, { id = "c9" })
