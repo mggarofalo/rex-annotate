@@ -93,6 +93,9 @@ function P.make_dir(dir) P.exec({ "mkdir", "-p", dir }) end
 -- only. A remote server would need the selection_copied event instead.
 P.readers = { { "pbpaste" }, { "wl-paste", "-n" }, { "xclip", "-o", "-selection", "clipboard" } }
 P.writers = { { "pbcopy" }, { "wl-copy" }, { "xclip", "-selection", "clipboard" } }
+-- Whether a key forwarded to another host sends this machine's clipboard
+-- along, for the host to fall back on. pbpaste is cheap.
+P.send_clipboard = true
 
 -- A new empty file beside path that only the owner can read, from mktemp.
 function P.temp_file(path)
@@ -253,6 +256,10 @@ local PS_UTF8 = "$u = New-Object System.Text.UTF8Encoding $false; "
   .. "[Console]::InputEncoding = $u; [Console]::OutputEncoding = $u; "
 WIN.readers = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "[Console]::Out.Write((Get-Clipboard -Raw))" } }
 WIN.writers = { { "powershell", "-NoProfile", "-Command", PS_UTF8 .. "Set-Clipboard -Value ([Console]::In.ReadToEnd())" } }
+-- A key forwarded to another host sends no clipboard: reading it here
+-- costs over a second (wscript, then PowerShell), and from Rex it failed
+-- when tried. The host falls back on its own, as when the read fails.
+WIN.send_clipboard = false
 
 -- No mktemp: a fresh name beside path, so the watcher and an action never
 -- share one. The state folder, under the user's profile, is already the
@@ -527,32 +534,20 @@ function M.rex_bin(override)
 end
 local rex_bin = M.rex_bin
 
--- Keys pressed in the Rex app on another Mac run that Mac's copy of this
--- plugin, with ctx.server naming the host the session lives on. The notes,
--- the selection records and the watcher are files and a process on the
--- host, so every action goes there: `rex -S host do` it and return.
+-- Keys pressed in the Rex app on another machine run that machine's copy
+-- of this plugin, with ctx.server naming the server the session lives on.
+-- The notes, the selection records and the watcher are files and a process
+-- on that host, so every action goes there. It goes through Rex's own
+-- connection, rex.server(ctx.server), to the host's RUN action, which
+-- starts the `rex do` there and returns at once. The key starts no
+-- process on the machine it was pressed on.
+local RUN = "annotate_run"
 
--- What `rex -S` takes for the host ctx.server names, from a `rex hosts
--- --json` result, or nil when no host matches. ctx.server is the name the
--- app gave that server; it is matched to a host's label, id or endpoint,
--- and the answer is the label (or the endpoint when there is none). A
--- machine's own server is never in its hosts list, so no match means here.
-function M.host_for(name, hosts)
-  for _, entry in ipairs(hosts and hosts.hosts or {}) do
-    local h = entry.host or entry
-    local endpoints = h.endpoints or {}
-    local label = h.label ~= "" and h.label or nil
-    local hit = name == h.label or name == h.id
-    for _, e in ipairs(endpoints) do hit = hit or name == e end
-    if hit then return label or endpoints[1] end
-  end
-end
-
--- The `rex do` that runs action `name` on host, for ctx's pane, with args,
+-- The `rex do` that runs action `name` here, for ctx's pane, with args,
 -- and the stdin to start it with: args go as JSON on stdin, not in argv,
 -- since they can hold selected or copied text and ps shows argv.
-function M.forward_argv(bin, host, name, ctx, args)
-  local argv = { bin, "-S", host, "do", name }
+function M.forward_argv(bin, name, ctx, args)
+  local argv = { bin, "do", name }
   if ctx.session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = ctx.session_id end
   if ctx.block_id then argv[#argv + 1] = "-b"; argv[#argv + 1] = ctx.block_id end
   if not (args and next(args)) then return argv end
@@ -806,35 +801,69 @@ function M.setup(opts)
   local by_id = {}
   for _, r in ipairs(rows) do by_id[r.id] = r end
 
+  -- The rex binary, looked for once per config load: on macOS each look
+  -- runs `sh` and `rex version`.
+  local bin
+  local function rex_once()
+    bin = bin or rex_bin(opts.rex)
+    return bin
+  end
+
   -- Registers an action that runs on the host of the session it was run
-  -- for (see M.host_for). The forwarded `rex do` starts detached, since
-  -- Rex kills a handler's undetached child when it returns; it waits there
-  -- for any prompt the action opens. A ctx.server that names no host runs
-  -- here, logged, so a name this was never seen with can't break local keys.
-  -- def.forward(args), when set, returns the args to send, adding what only
-  -- this machine has.
+  -- for, through that host's RUN action (see RUN). A ctx.server that
+  -- rex.servers() doesn't list runs here, logged, so a name this was never
+  -- seen with can't break local keys. def.forward(args), when set, returns
+  -- the args to send, adding what only this machine has.
+  local forwardable = {}
   local function action(def)
     -- forward is ours: Rex warns about a def field it doesn't know
     local run, forward = def.run, def.forward
     def.forward = nil
+    forwardable[def.name] = true
     def.run = function(ctx, args)
       if ctx.server ~= nil then
-        local bin = rex_bin(opts.rex)
-        local r = P.exec({ bin, "hosts", "--json" })
-        local host = r and r.ok and M.host_for(ctx.server, rex.json.decode(r.stdout))
-        if host then
+        -- looked up, not pcall'd: rex.server raises for a name it doesn't
+        -- know, and a caught error in Rex's Lua detaches open upvalues
+        local known = false
+        for _, name in ipairs(rex.servers() or {}) do known = known or name == ctx.server end
+        if known then
+          local host = rex.server(ctx.server)
           if forward then args = forward(args or {}) end
-          local argv, stdin = M.forward_argv(bin, host, def.name, ctx, args)
-          assert(P.start(argv, { detach = true, stdin = stdin }))
-          return { forwarded = host }
+          local sent = { action = def.name, session_id = ctx.session_id, block_id = ctx.block_id }
+          if args and next(args) then sent.args = args end
+          local r, err = host.call("client.action", { action = RUN, args = sent })
+          if not r then
+            error("annotate: " .. def.name .. " didn't start on " .. ctx.server .. " (is annotate there up to date?): "
+              .. tostring(err), 0)
+          end
+          return { forwarded = ctx.server }
         end
-        rex.log("warn", "annotate: no host in `rex hosts` matches ctx.server "
+        rex.log("warn", "annotate: rex.servers() doesn't list ctx.server "
           .. string.format("%q", tostring(ctx.server)) .. ", so " .. def.name .. " runs here")
       end
       return run(ctx, args)
     end
     rex.action(def)
   end
+
+  -- The host's end of a forward: starts the action in a detached `rex do`
+  -- here and returns, so the caller's wait (10 s at most) is one round
+  -- trip. A `rex do` has no time limit, and it waits for any prompt the
+  -- action opens; Rex kills a handler's undetached child when it returns.
+  -- Only the actions above, so a caller can't name any other.
+  rex.action{
+    name = RUN,
+    title = "Annotate: Run for Another Machine",
+    description = "Used by annotate on another machine: starts one annotate action here, for a key pressed there.",
+    category = "Annotate",
+    args = { action = "string", session_id = "string?", block_id = "string?", args = "object?" },
+    run = function(_, a)
+      if not forwardable[a.action] then error("annotate: " .. tostring(a.action) .. " isn't an annotate action", 0) end
+      local argv, stdin = M.forward_argv(rex_once(), a.action, a, a.args)
+      assert(P.start(argv, { detach = true, stdin = stdin }))
+      return { started = a.action }
+    end,
+  }
 
   -- The list operations. Actions and palette rows both call these directly:
   -- an action run by rex.invoke can't prompt.
@@ -1167,9 +1196,10 @@ function M.setup(opts)
     category = "Annotate",
     args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?",
       clipboard = "string?" },
-    -- pressed on another Mac: the clipboard to fall back on is that Mac's
+    -- pressed on another machine: the clipboard to fall back on is that
+    -- one's, where the platform can read it without a slow process
     forward = function(args)
-      if args.quote then return args end
+      if args.quote or not P.send_clipboard then return args end
       local out = {}
       for k, v in pairs(args) do out[k] = v end
       local c = first_ok(P.readers)
@@ -1257,8 +1287,7 @@ function M.setup(opts)
   }
 
   local function start_watcher()
-    local bin = rex_bin(opts.rex)
-    local argv = { bin, "do", "--all", "-e", WATCHER:format(PIDFILE, MODULE, tostring(debounce), token()) }
+    local argv = { rex_once(), "do", "--all", "-e", WATCHER:format(PIDFILE, MODULE, tostring(debounce), token()) }
     P.make_dir(DIR)
     assert(P.start(argv, { detach = true }))
   end
