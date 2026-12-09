@@ -78,8 +78,16 @@ function P.state_dir(getenv)
   return home(getenv) .. "/.local/state"
 end
 
+-- Runs a command and waits for it, as rex.exec does. Every command this
+-- plugin runs goes through here or P.start, so a platform can change how.
+function P.exec(argv, opts) return rex.exec(argv, opts) end
+
+-- Starts a command that outlives the action that started it, as
+-- rex.exec.start does with detach.
+function P.start(argv, opts) return rex.exec.start(argv, opts) end
+
 -- Makes dir and its parents; one that exists is fine.
-function P.make_dir(dir) rex.exec({ "mkdir", "-p", dir }) end
+function P.make_dir(dir) P.exec({ "mkdir", "-p", dir }) end
 
 -- ponytail: clipboard runs where the Rex server runs, so this is local-server
 -- only. A remote server would need the selection_copied event instead.
@@ -88,7 +96,7 @@ P.writers = { { "pbcopy" }, { "wl-copy" }, { "xclip", "-selection", "clipboard" 
 
 -- A new empty file beside path that only the owner can read, from mktemp.
 function P.temp_file(path)
-  local r = rex.exec({ "mktemp", path .. ".XXXXXX" })
+  local r = P.exec({ "mktemp", path .. ".XXXXXX" })
   return r and r.ok and r.stdout:gsub("%s+$", "") or nil
 end
 
@@ -106,7 +114,7 @@ end
 -- Whether bin is there to run. Rex logs a config warning when rex.exec
 -- raises for a missing program, even under pcall, so sh looks for it first.
 function P.has_program(bin)
-  local found = rex.exec({ "/bin/sh", "-c", 'command -v "$1" >/dev/null', "sh", bin })
+  local found = P.exec({ "/bin/sh", "-c", 'command -v "$1" >/dev/null', "sh", bin })
   return found and found.ok or false
 end
 
@@ -125,7 +133,7 @@ WIN.keys = {
 
 -- cmd's mkdir makes the parents too, and fails harmlessly when dir exists.
 -- It reads a forward slash as a switch.
-function WIN.make_dir(dir) rex.exec({ "cmd", "/d", "/c", "mkdir", (dir:gsub("/", "\\")) }) end
+function WIN.make_dir(dir) P.exec({ "cmd", "/d", "/c", "mkdir", (dir:gsub("/", "\\")) }) end
 
 -- PowerShell's pipes default to the OEM code page; set both ends to UTF-8.
 local PS_UTF8 = "$u = New-Object System.Text.UTF8Encoding $false; "
@@ -159,7 +167,7 @@ function WIN.has_program(bin)
     if f then f:close() end
     return f ~= nil
   end
-  local found = rex.exec({ "where.exe", "/q", bin })
+  local found = P.exec({ "where.exe", "/q", bin })
   return found and found.ok or false
 end
 
@@ -222,7 +230,7 @@ end
 local function first_ok(cmds, opts)
   local why
   for _, argv in ipairs(cmds) do
-    local r, err = rex.exec(argv, opts)
+    local r, err = P.exec(argv, opts)
     if r and r.ok then return r end
     why = r and (r.stderr:match("[^\r\n]*%S[^\r\n]*") or ("exit " .. tostring(r.code))) or err
   end
@@ -386,7 +394,7 @@ end)
 function M.rex_bin(override)
   for _, bin in ipairs(P.rex_candidates(os.getenv, override)) do
     local ran, r = false, nil
-    if P.has_program(bin) then ran, r = pcall(rex.exec, { bin, "version" }) end
+    if P.has_program(bin) then ran, r = pcall(P.exec, { bin, "version" }) end
     if ran and r and r.ok then return bin end
   end
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
@@ -686,12 +694,12 @@ function M.setup(opts)
     def.run = function(ctx, args)
       if ctx.server ~= nil then
         local bin = rex_bin(opts.rex)
-        local r = rex.exec({ bin, "hosts", "--json" })
+        local r = P.exec({ bin, "hosts", "--json" })
         local host = r and r.ok and M.host_for(ctx.server, rex.json.decode(r.stdout))
         if host then
           if forward then args = forward(args or {}) end
           local argv, stdin = M.forward_argv(bin, host, def.name, ctx, args)
-          assert(rex.exec.start(argv, { detach = true, stdin = stdin }))
+          assert(P.start(argv, { detach = true, stdin = stdin }))
           return { forwarded = host }
         end
         rex.log("warn", "annotate: no host in `rex hosts` matches ctx.server "
@@ -1126,7 +1134,7 @@ function M.setup(opts)
     local bin = rex_bin(opts.rex)
     local argv = { bin, "do", "--all", "-e", WATCHER:format(PIDFILE, MODULE, tostring(debounce), token()) }
     P.make_dir(DIR)
-    assert(rex.exec.start(argv, { detach = true }))
+    assert(P.start(argv, { detach = true }))
   end
 
   -- Every config load starts one, which replaces the one running (it sees
