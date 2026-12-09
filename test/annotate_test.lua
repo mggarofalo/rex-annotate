@@ -334,34 +334,32 @@ do
   os.remove(PIDF)
 end
 
--- remote keys: a key pressed in another Mac's app runs that Mac's plugin
--- with ctx.server set; the action goes to the session's host instead
+-- remote keys: a key pressed in another machine's app runs that machine's
+-- plugin with ctx.server set; the action goes to the session's host,
+-- through rex.server, to the host's annotate_run, which starts `rex do`
 do
-  local HOSTS = { hosts = {
-    { host = { id = "host:mini", label = "mini", endpoints = { "https://mini-rex.example" } } },
-    { host = { id = "host:bare", label = "", endpoints = { "https://bare-rex.example" } } },
-  } }
-  eq("host_for: label", M.host_for("mini", HOSTS), "mini")
-  eq("host_for: id", M.host_for("host:mini", HOSTS), "mini")
-  eq("host_for: endpoint", M.host_for("https://mini-rex.example", HOSTS), "mini")
-  eq("host_for: no label gives the endpoint", M.host_for("host:bare", HOSTS), "https://bare-rex.example")
-  eq("host_for: unknown", M.host_for("mbp", HOSTS), nil)
-  eq("host_for: no hosts", M.host_for("mini", nil), nil)
   local ctx = { server = "mini", session_id = "s1", block_id = "b1" }
-  eq("forward_argv: no args", table.concat(M.forward_argv("rex", "mini", "annotate_review", ctx, {}), " "),
-    "rex -S mini do annotate_review -s s1 -b b1")
-  eq("forward_argv: no args, no stdin", select(2, M.forward_argv("rex", "mini", "annotate_review", ctx, {})), nil)
-  local argv, stdin = M.forward_argv("rex", "mini", "annotate_add", ctx, { quote = "secret b=c" })
+  eq("forward_argv: no args", table.concat(M.forward_argv("rex", "annotate_review", ctx, {}), " "),
+    "rex do annotate_review -s s1 -b b1")
+  eq("forward_argv: no args, no stdin", select(2, M.forward_argv("rex", "annotate_review", ctx, {})), nil)
+  local argv, stdin = M.forward_argv("rex", "annotate_add", ctx, { quote = "secret b=c" })
   -- args can hold selected text: on stdin, where ps can't show them
-  eq("forward_argv: args from stdin", table.concat(argv, " "), "rex -S mini do annotate_add -s s1 -b b1 --args -")
+  eq("forward_argv: args from stdin", table.concat(argv, " "), "rex do annotate_add -s s1 -b b1 --args -")
   eq("forward_argv: args survive", rex.json.decode(stdin).quote, "secret b=c")
 
-  local starts, logs = {}, {}
-  local saved_exec, saved_log = rex.exec, rex.log
+  local starts, logs, calls = {}, {}, {}
+  local saved_exec, saved_log, saved_server, saved_servers = rex.exec, rex.log, rex.server, rex.servers
+  rex.servers = function() return { "mbp", "mini" } end
+  rex.server = function(name)
+    if name ~= "mini" then error("rex.server called for " .. name) end
+    return { call = function(method, p)
+      calls[#calls + 1] = { server = name, method = method, p = p }
+      return { result = {} }
+    end }
+  end
   rex.exec = setmetatable({ start = function(a, o) starts[#starts + 1] = { argv = a, opts = o }; return {} end },
     { __call = function(_, a, o)
       if a[2] == "version" then return { ok = true } end
-      if a[2] == "hosts" then return { ok = true, stdout = rex.json.encode(HOSTS) } end
       return saved_exec(a, o)
     end })
   rex.log = function(level, msg) logs[#logs + 1] = level .. " " .. msg end
@@ -371,39 +369,55 @@ do
   board.text, board.reads = "copied on this Mac", 0
   -- every key's action forwards, and nothing runs or changes here
   for _, name in ipairs({ "annotate_add", "annotate_review", "annotate_paste", "annotate_undo", "annotate_copy" }) do
-    local n = #starts
+    local n, c = #starts, #calls
     local r = invoke(name, {}, { server = "mini", session_id = "s1", block_id = "b1" })
     eq(name .. " remote: forwarded", r and r.forwarded, "mini")
-    eq(name .. " remote: one rex do", #starts, n + 1)
-    eq(name .. " remote: argv", starts[#starts] and table.concat(starts[#starts].argv, " "),
-      "rex -S mini do " .. name .. " -s s1 -b b1" .. (name == "annotate_add" and " --args -" or ""))
-    eq(name .. " remote: detached", starts[#starts] and starts[#starts].opts.detach, true)
+    eq(name .. " remote: no process here", #starts, n)
+    eq(name .. " remote: one call", #calls, c + 1)
+    local call = calls[#calls]
+    eq(name .. " remote: client.action", call.method, "client.action")
+    eq(name .. " remote: to annotate_run", call.p.action, "annotate_run")
+    eq(name .. " remote: names the action and pane", call.p.args.action .. " " .. call.p.args.session_id .. " "
+      .. call.p.args.block_id, name .. " s1 b1")
+    eq(name .. " remote: no session on the call itself", call.p.session_id, nil)
+    eq(name .. " remote: args only for add", call.p.args.args ~= nil, name == "annotate_add")
   end
   -- the add key carries this Mac's clipboard, for the host to fall back on
-  local add_start = starts[#starts - 4]
-  eq("add remote: this Mac's clipboard sent", add_start and rex.json.decode(add_start.opts.stdin).clipboard,
-    "copied on this Mac")
+  local add_call = calls[#calls - 4]
+  eq("add remote: this Mac's clipboard sent", add_call.p.args.args.clipboard, "copied on this Mac")
   eq("add remote: clipboard read here once", board.reads, 1)
   -- a given quote needs no clipboard
   invoke("annotate_add", { quote = "q" }, { server = "mini", session_id = "s1", block_id = "b1" })
-  local given = rex.json.decode(starts[#starts].opts.stdin)
+  local given = calls[#calls].p.args.args
   eq("add remote with a quote: no clipboard", tostring(given.clipboard) .. "|" .. given.quote, "nil|q")
   eq("add remote with a quote: no clipboard read", board.reads, 1)
   eq("remote: no prompt here", #asked, 0)
   eq("remote: notes here untouched", #state().notes, 1)
-  -- a server name no host matches runs here, logged
-  answers = { NIL }
+  -- the host's end: one detached `rex do`, args on stdin
   local n = #starts
+  local r = invoke("annotate_run", { action = "annotate_add", session_id = "s1", block_id = "b1",
+    args = { clipboard = "their clip" } })
+  eq("run: started", r and r.started, "annotate_add")
+  eq("run: one rex do", #starts, n + 1)
+  eq("run: argv", table.concat(starts[#starts].argv, " "), "rex do annotate_add -s s1 -b b1 --args -")
+  eq("run: detached", starts[#starts].opts.detach, true)
+  eq("run: args on stdin", rex.json.decode(starts[#starts].opts.stdin).clipboard, "their clip")
+  invoke("annotate_run", { action = "annotate_review", session_id = "s1", block_id = "b1" })
+  eq("run: no args, no stdin", starts[#starts].opts.stdin, nil)
+  eq("run: no args argv", table.concat(starts[#starts].argv, " "), "rex do annotate_review -s s1 -b b1")
+  -- a server name rex.server doesn't know runs here, logged
+  answers = { NIL }
+  local c = #calls
   invoke("annotate_review", {}, { server = "who", session_id = "s1", block_id = "b1" })
   eq("unknown server: runs here", #asked, 1)
-  eq("unknown server: nothing forwarded", #starts, n)
+  eq("unknown server: nothing forwarded", #calls, c)
   eq("unknown server: logged", logs[#logs] and logs[#logs]:find('ctx.server "who"', 1, true) ~= nil, true)
   -- no server: here, as before
   answers, asked = { NIL }, {}
   invoke("annotate_review", {}, { session_id = "s1", block_id = "b1" })
   eq("local: runs here", #asked, 1)
-  eq("local: nothing forwarded", #starts, n)
-  rex.exec, rex.log = saved_exec, saved_log
+  eq("local: nothing forwarded", #calls, c)
+  rex.exec, rex.log, rex.server, rex.servers = saved_exec, saved_log, saved_server, saved_servers
   reset()
 end
 
@@ -529,8 +543,8 @@ do
   eq("win load: review on ctrl+shift+r", binds["ctrl+shift+r"], "annotate_review")
   eq("win load: paste on ctrl+alt+shift+a", binds["ctrl+alt+shift+a"], "annotate_paste")
   eq("win load: no cmd key", binds["cmd+shift+a"], nil)
-  -- the watcher, and a key pressed for a session on another host: each
-  -- command through wscript, none straight, and rex found without running
+  -- the watcher: through wscript, and rex found without running. A key
+  -- pressed for a session on another host starts no process at all.
   local T = STATE .. "/wload"
   real_exec({ "mkdir", "-p", T .. "/bin" })
   io.open(T .. "/bin/rex.com", "w"):close()
@@ -540,27 +554,30 @@ do
   local saved_exec = rex.exec
   rex.exec = setmetatable({ start = function(a, o) starts[#starts + 1] = a; return {} end }, { __call = function(_, a)
     runs[#runs + 1] = a
-    local f = io.open(a[5] or "", "rb")
-    local line = f and f:read("*a") or ""
-    if f then f:close() end
-    local out = line:match('>"([^"]+)"')
-    if out and line:find("hosts --json", 1, true) then
-      local o = io.open(out, "wb")
-      o:write(rex.json.encode({ hosts = { { host = { id = "host:mini", label = "mini", endpoints = {} } } } }))
-      o:close()
-    end
     return { ok = true, code = 0 }
   end })
+  local calls, saved_server, saved_servers = {}, rex.server, rex.servers
+  rex.servers = function() return { "mini" } end
+  rex.server = function(name)
+    return { call = function(method, p) calls[#calls + 1] = p; return { result = {} } end }
+  end
   MW.setup{}
   eq("win load: the watcher starts", #starts, 1)
   eq("win load: the watcher through wscript", starts[1] and starts[1][1], "C:\\W\\System32\\wscript.exe")
-  local r = invoke("annotate_review", {}, { server = "mini", session_id = "s1", block_id = "b1" })
-  eq("win remote: forwarded", r and r.forwarded, "mini")
-  eq("win remote: through wscript", starts[2] and starts[2][1], "C:\\W\\System32\\wscript.exe")
+  local nruns = #runs
+  for _, name in ipairs({ "annotate_add", "annotate_review" }) do
+    local r = invoke(name, {}, { server = "mini", session_id = "s1", block_id = "b1" })
+    eq("win remote " .. name .. ": forwarded", r and r.forwarded, "mini")
+  end
+  eq("win remote: no process started", #starts, 1)
+  eq("win remote: no process run", #runs, nruns)
+  eq("win remote: two calls", #calls, 2)
+  -- no slow PowerShell clipboard read: the host falls back on its own
+  eq("win remote add: no clipboard sent", calls[1] and calls[1].args.args, nil)
   local straight = 0
   for _, a in ipairs(runs) do if a[1] ~= "C:\\W\\System32\\wscript.exe" then straight = straight + 1 end end
   eq("win: nothing runs straight", straight, 0)
-  rex.exec = saved_exec
+  rex.exec, rex.server, rex.servers = saved_exec, saved_server, saved_servers
   os.getenv = saved_getenv
   for k in pairs(binds) do binds[k] = nil end
   M.setup{ watch = false }
@@ -1174,6 +1191,25 @@ end
 -- Windows: Run expands a %NAME% pair, and cmd can't see an escaped quote
 if pcall(M.win_cmdline, { "%PATH%" }) then out[#out + 1] = "FAIL cmdline: a % pair is refused" end
 if pcall(M.platforms.windows.exec, { 'a"b' }) then out[#out + 1] = "FAIL win exec: a quote can't go through cmd" end
+-- the host's annotate_run starts only annotate's own actions
+do
+  local started = 0
+  local saved_start = rex.exec.start
+  rex.exec.start = function() started = started + 1; return {} end
+  if pcall(invoke, "annotate_run", { action = "leaf_open" }) then out[#out + 1] = "FAIL run: only annotate's actions" end
+  rex.exec.start = saved_start
+  if started ~= 0 then out[#out + 1] = "FAIL run: refused starts nothing" end
+end
+-- a host that can't be reached, or has no annotate_run: an error, not silence
+do
+  local saved_server, saved_servers = rex.server, rex.servers
+  rex.servers = function() return { "mini" } end
+  rex.server = function() return { call = function() return nil, 'no action "annotate_run"' end } end
+  local ok, why = pcall(invoke, "annotate_review", {}, { server = "mini", session_id = "s1", block_id = "b1" })
+  rex.server, rex.servers = saved_server, saved_servers
+  if ok then out[#out + 1] = "FAIL remote failure: raises" end
+  if not tostring(why):find("didn't start on mini", 1, true) then out[#out + 1] = "FAIL remote failure: says so: " .. tostring(why) end
+end
 reset()
 local failed = #out
 out[#out + 1] = failed == 0 and "all passed" or (failed .. " failed")
