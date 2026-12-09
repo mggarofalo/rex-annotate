@@ -167,10 +167,13 @@ Rex reads its config from `%APPDATA%\rex\init.lua` on Windows; load annotate the
 
 - binds `ctrl` keys instead of `cmd` (above);
 - keeps its files in `%USERPROFILE%\.local\state` when `HOME` and `XDG_STATE_HOME` are unset;
-- makes that folder with `cmd /c mkdir`, and writes each file through a temp file of its own (the watcher and an action can write at once), which it then renames into place;
+- runs every command hidden. Rex's server has no console, so Windows would give each console program it starts a window of its own. annotate starts `wscript.exe`, which has none, on a small launcher it writes to `%TEMP%\rex-annotate-hidden.js`; the launcher runs the command with its window hidden. Input and output go through files in `%TEMP%`, deleted when the command is done;
+- makes that folder with `cmd`'s `mkdir`, once per config load, and writes each file through a temp file of its own (the watcher and an action can write at once), which it then renames into place;
 - uses Windows PowerShell's `Get-Clipboard` and `Set-Clipboard`, as UTF-8;
-- finds `rex` with `where.exe`, then at `%LOCALAPPDATA%\Superlogical\Rex\rex.exe` (the Windows app) and `%ProgramFiles%\Rex Server\rex.exe` (the server package);
+- finds `rex` on `PATH` (with `PATHEXT`, as `cmd` does) without running anything, then at `%LOCALAPPDATA%\Superlogical\Rex\rex.com` (the Windows app's command; `rex.exe` beside it is the app) and `%ProgramFiles%\Rex Server\rex.exe` (the server package). It skips the `rex version` check, which would cost a process per key press;
 - counts `claude.exe` as Claude Code.
+
+A key pressed with a selection recorded, for a session on this machine, starts no process at all. For a session on another host it starts three, all hidden: `rex hosts`, the clipboard read for the fallback, and the forwarded `rex do`.
 
 The selection watcher runs there as everywhere: it needs no shell, `ps` or `kill` (see [How it works](#how-it-works)).
 

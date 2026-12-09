@@ -419,23 +419,91 @@ do
   eq("mac: keys use cmd", M.platforms.unix.keys.add, "cmd+shift+a")
   eq("win: clipboard through powershell", W.readers[1][1] .. " " .. W.writers[1][1], "powershell powershell")
   local c = W.rex_candidates(env{ LOCALAPPDATA = "C:\\L", ProgramFiles = "C:\\P" })
-  eq("win: rex candidates", table.concat(c, "|"), "rex|C:\\L\\Superlogical\\Rex\\rex.exe|C:\\P\\Rex Server\\rex.exe")
+  eq("win: rex candidates, the app's rex.com", table.concat(c, "|"), "rex|C:\\L\\Superlogical\\Rex\\rex.com|C:\\P\\Rex Server\\rex.exe")
   eq("win: override first", W.rex_candidates(env{}, "x")[1], "x")
-  local ran = {}
+
+  -- every command runs hidden: wscript, which has no window, runs the
+  -- launcher on a file holding the command line
+  local T = STATE .. "/wtmp"
+  real_exec({ "mkdir", "-p", T .. "/bin" })
+  local saved_getenv = os.getenv
+  local fake = { TEMP = T .. "/", SystemRoot = "C:\\Windows", PATH = "C:\\none;" .. T .. "/bin/", PATHEXT = ".COM;.EXE" }
+  os.getenv = function(k) if fake[k] ~= nil then return fake[k] end return saved_getenv(k) end
+  local function read(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local t = f:read("*a")
+    f:close()
+    return t
+  end
+  local function write(path, text) local f = assert(io.open(path, "wb")); f:write(text); f:close() end
+
+  eq("cmdline: plain", M.win_cmdline({ "rex", "do", "x" }), "rex do x")
+  eq("cmdline: spaces, quotes, backslashes", M.win_cmdline({ "C:\\Program Files\\r.exe", 'say "hi"', "", "a\\b\\", "a b\\" }),
+    '"C:\\Program Files\\r.exe" "say \\"hi\\"" "" a\\b\\ "a b\\\\"')
+  eq("cmdline: a backslash before a quote doubles", M.win_cmdline({ 'a\\"b' }), '"a\\\\\\"b"')
+  eq("cmdline: cmd operators quoted", M.win_cmdline({ "a&b", "x|y", "(z)" }), '"a&b" "x|y" "(z)"')
+  eq("cmdline: newlines quoted", M.win_cmdline({ "a\nb" }), '"a\nb"')
+  eq("cmdline: one % runs", M.win_cmdline({ "100%" }), "100%")
+
+  local runs, starts = {}, {}
   local saved_exec = rex.exec
-  rex.exec = setmetatable({ start = saved_exec.start }, { __call = function(_, a)
-    ran[#ran + 1] = table.concat(a, " ")
-    if a[1] == "where.exe" then return { ok = a[3] == "rex" } end
-    return { ok = true }
+  rex.exec = setmetatable({ start = function(a, o)
+    starts[#starts + 1] = { argv = a, opts = o, line = read(a[5]) }
+    return {}
+  end }, { __call = function(_, a, o)
+    local line = read(a[5])
+    runs[#runs + 1] = { argv = a, opts = o, line = line, stdin = a[6] and read(a[6]) }
+    -- the command, played: its output into the redirect files
+    local out, err = line:match('>"([^"]+)" 2>"([^"]+)"')
+    if out then write(out, "hello\r\nworld"); write(err, "") end
+    return { ok = true, code = 0 }
   end })
-  eq("win: where.exe finds rex", W.has_program("rex"), true)
-  eq("win: where.exe misses", W.has_program("nope"), false)
-  eq("win: a missing path", W.has_program("C:\\no\\rex.exe"), false)
-  eq("win: a path that opens", W.has_program("./annotate.lua"), true)
+  local r = W.exec({ "C:\\Rex\\rex.com", "hosts", "--json" }, { stdin = "in" })
+  local run = runs[#runs]
+  eq("win exec: wscript", run.argv[1], "C:\\Windows\\System32\\wscript.exe")
+  eq("win exec: batch mode, no logo", run.argv[2] .. " " .. run.argv[3], "//B //Nologo")
+  eq("win exec: the launcher, in TEMP", run.argv[4], T .. "/\\rex-annotate-hidden.js")
+  eq("win exec: the launcher written", read(run.argv[4]) ~= nil and read(run.argv[4]):find("Run(line, 0, true)", 1, true) ~= nil, true)
+  eq("win exec: the line, through cmd with redirects",
+    run.line:match('^cmd /d /s /c "C:\\Rex\\rex%.com hosts %-%-json <"[^"]+%.in" >"[^"]+%.out" 2>"[^"]+%.err""$') ~= nil, true)
+  eq("win exec: stdin in a file, for the launcher to delete", run.stdin, "in")
+  eq("win exec: CRLF comes back as LF", r and r.stdout, "hello\nworld")
+  eq("win exec: ok from the exit code", r and r.ok, true)
+  eq("win exec: output files removed", read(run.line:match('>"([^"]+)"')), nil)
+  local n = #runs
   W.make_dir("C:/Users/u/.local/state")
-  eq("win: mkdir through cmd, backslashes", ran[#ran], "cmd /d /c mkdir C:\\Users\\u\\.local\\state")
-  eq("win: no sh anywhere", table.concat(ran, "\n"):find("sh ", 1, true), nil)
+  W.make_dir("C:/Users/u/.local/state")
+  eq("win: mkdir through cmd, backslashes", runs[n + 1] and runs[n + 1].line:match('^cmd /d /s /c "mkdir C:\\Users\\u\\%.local\\state <') ~= nil, true)
+  eq("win: mkdir once per folder", #runs, n + 1)
+  eq("win: no sh anywhere", table.concat((function() local t = {} for i, x in ipairs(runs) do t[i] = x.line end return t end)(), "\n"):find("sh ", 1, true), nil)
+
+  -- a detached start: straight from the launcher, quotes and all; with
+  -- stdin, through cmd, the file deleted when the command exits
+  W.start({ "C:\\Rex\\rex.com", "do", "-e", 'local x = "y"\nreturn x' }, { detach = true })
+  eq("win start: detached", starts[1].opts.detach, true)
+  eq("win start: no cmd without stdin", starts[1].line, 'C:\\Rex\\rex.com do -e "local x = \\"y\\"\nreturn x"')
+  eq("win start: nothing else to delete", starts[1].argv[6], nil)
+  W.start({ "C:\\Rex\\rex.com", "-S", "mini", "do", "annotate_add", "--args", "-" }, { detach = true, stdin = '{"quote":"q"}' })
+  eq("win start: stdin redirected", starts[2].line:match('^cmd /d /s /c "C:\\Rex\\rex%.com %-S mini do annotate_add %-%-args %- <"[^"]+%.in""$') ~= nil, true)
+  eq("win start: the args file, deleted after", read(starts[2].argv[6]), '{"quote":"q"}')
   rex.exec = saved_exec
+
+  -- which: PATH and PATHEXT, without running anything
+  write(T .. "/bin/rex.com", "")
+  eq("win which: on PATH, .com first", W.which("rex"), T .. "/bin/rex.com")
+  eq("win which: a missing name", W.which("nope"), nil)
+  eq("win which: a missing path", W.which("C:\\no\\rex.exe"), nil)
+  eq("win which: a path that opens", W.which("./annotate.lua"), "./annotate.lua")
+  eq("win find_rex: runs nothing", (function()
+    local ran = false
+    local saved = rex.exec
+    rex.exec = setmetatable({ start = saved.start }, { __call = function() ran = true; return { ok = true } end })
+    local found = W.find_rex("rex")
+    rex.exec = saved
+    return tostring(found) .. " " .. tostring(ran)
+  end)(), T .. "/bin/rex.com false")
+  os.getenv = saved_getenv
   -- each write gets its own temp file
   local target = STATE .. "/win-replace.json"
   local f = io.open(target, "w"); f:write("old"); f:close()
@@ -461,15 +529,39 @@ do
   eq("win load: review on ctrl+shift+r", binds["ctrl+shift+r"], "annotate_review")
   eq("win load: paste on ctrl+alt+shift+a", binds["ctrl+alt+shift+a"], "annotate_paste")
   eq("win load: no cmd key", binds["cmd+shift+a"], nil)
-  local starts = {}
+  -- the watcher, and a key pressed for a session on another host: each
+  -- command through wscript, none straight, and rex found without running
+  local T = STATE .. "/wload"
+  real_exec({ "mkdir", "-p", T .. "/bin" })
+  io.open(T .. "/bin/rex.com", "w"):close()
+  local fake = { OS = "Windows_NT", TEMP = T .. "/", SystemRoot = "C:\\W", PATH = T .. "/bin/", PATHEXT = ".COM;.EXE" }
+  os.getenv = function(k) if fake[k] ~= nil then return fake[k] end return saved_getenv(k) end
+  local starts, runs = {}, {}
   local saved_exec = rex.exec
   rex.exec = setmetatable({ start = function(a, o) starts[#starts + 1] = a; return {} end }, { __call = function(_, a)
-    if a[1] == "where.exe" or a[2] == "version" then return { ok = true } end
-    return { ok = true }
+    runs[#runs + 1] = a
+    local f = io.open(a[5] or "", "rb")
+    local line = f and f:read("*a") or ""
+    if f then f:close() end
+    local out = line:match('>"([^"]+)"')
+    if out and line:find("hosts --json", 1, true) then
+      local o = io.open(out, "wb")
+      o:write(rex.json.encode({ hosts = { { host = { id = "host:mini", label = "mini", endpoints = {} } } } }))
+      o:close()
+    end
+    return { ok = true, code = 0 }
   end })
   MW.setup{}
-  rex.exec = saved_exec
   eq("win load: the watcher starts", #starts, 1)
+  eq("win load: the watcher through wscript", starts[1] and starts[1][1], "C:\\W\\System32\\wscript.exe")
+  local r = invoke("annotate_review", {}, { server = "mini", session_id = "s1", block_id = "b1" })
+  eq("win remote: forwarded", r and r.forwarded, "mini")
+  eq("win remote: through wscript", starts[2] and starts[2][1], "C:\\W\\System32\\wscript.exe")
+  local straight = 0
+  for _, a in ipairs(runs) do if a[1] ~= "C:\\W\\System32\\wscript.exe" then straight = straight + 1 end end
+  eq("win: nothing runs straight", straight, 0)
+  rex.exec = saved_exec
+  os.getenv = saved_getenv
   for k in pairs(binds) do binds[k] = nil end
   M.setup{ watch = false }
   eq("mac load: still cmd", binds["cmd+shift+a"], "annotate_add")
@@ -510,6 +602,7 @@ eq("asked: picker, picker, picker, field, hub", #asked, 5)
 -- every type opens a field; Enter alone saves the bare type, unless it needs text
 reset()
 add("c1", "b1", "v1", "")
+if not asked[2] then print(rex.json.encode(asked)); print(table.concat(out, "\n")) end
 eq("y bare", last_note().note, "yes")
 eq("y field opened", asked[2].confirm, "Save")
 eq("y field title", asked[2].title, "yes, do it — “c1”")
@@ -1078,6 +1171,9 @@ local ok_w, err_w = pcall(M.setup, { watch = "often" })
 if ok_w or not tostring(err_w):find("watch must be true or false", 1, true) then
   out[#out + 1] = "FAIL watch error names the allowed values: " .. tostring(err_w)
 end
+-- Windows: Run expands a %NAME% pair, and cmd can't see an escaped quote
+if pcall(M.win_cmdline, { "%PATH%" }) then out[#out + 1] = "FAIL cmdline: a % pair is refused" end
+if pcall(M.platforms.windows.exec, { 'a"b' }) then out[#out + 1] = "FAIL win exec: a quote can't go through cmd" end
 reset()
 local failed = #out
 out[#out + 1] = failed == 0 and "all passed" or (failed .. " failed")

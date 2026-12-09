@@ -118,6 +118,13 @@ function P.has_program(bin)
   return found and found.ok or false
 end
 
+-- What to run the rex candidate bin by, when it is there and runs.
+function P.find_rex(bin)
+  if not P.has_program(bin) then return nil end
+  local ran, r = pcall(P.exec, { bin, "version" })
+  return ran and r and r.ok and bin or nil
+end
+
 -- Windows has no sh, mkdir -p, mktemp or ps, and Rex logs a config warning
 -- for each program it can't find, so the platform's own tools stand in.
 local WIN = setmetatable({}, { __index = P })
@@ -131,9 +138,115 @@ WIN.keys = {
   undo = false,
 }
 
+-- Rex's server has no console, so Windows gives every console program it
+-- starts a console window of its own: one key press flashed several, and
+-- the forwarded `rex do` held one open while its prompt showed. wscript
+-- has no window, and this launcher, run by it, starts the command with
+-- its window hidden. It reads the command line from the file named first,
+-- since its own arguments can't carry a quote, waits for the command,
+-- then deletes every file it was given. Its exit code is the command's.
+local LAUNCHER = [[
+var fso = new ActiveXObject("Scripting.FileSystemObject"), a = WScript.Arguments;
+var s = new ActiveXObject("ADODB.Stream");
+s.Type = 2; s.Charset = "utf-8"; s.Open(); s.LoadFromFile(a(0));
+var line = s.ReadText(); s.Close();
+var code = new ActiveXObject("WScript.Shell").Run(line, 0, true);
+for (var i = 0; i < a.length; i++) { try { fso.DeleteFile(a(i), true); } catch (e) {} }
+WScript.Quit(code);
+]]
+
+local function write_file(path, text)
+  local f = assert(io.open(path, "wb"))
+  f:write(text)
+  f:close()
+end
+
+-- A new file name in the user's temp folder, for the launcher's files.
+local function temp_dir() return os.getenv("TEMP") or os.getenv("TMP") or P.state_dir(os.getenv) end
+local function scratch(ext) return temp_dir() .. "\\rex-annotate-" .. token() .. ext end
+
+-- argv as one Windows command line: each argument quoted so the program
+-- splits it back unchanged (CommandLineToArgvW), and whenever cmd would
+-- read it as an operator. Run expands %NAME% pairs, which no quoting
+-- stops, so a line with two % is refused.
+function M.win_cmdline(argv)
+  local out = {}
+  for i, a in ipairs(argv) do
+    if a == "" or a:find('[%s"&|<>^()]') then
+      a = '"' .. a:gsub('(\\*)"', '%1%1\\"'):gsub("(\\+)$", "%1%1") .. '"'
+    end
+    out[i] = a
+  end
+  local line = table.concat(out, " ")
+  assert(select(2, line:gsub("%%", "")) < 2, "annotate: a command with two % can't run hidden on Windows")
+  return line
+end
+
+-- argv through cmd, for its redirects. cmd pairs every quote, so it can't
+-- see an escaped one: an argument holding a quote is refused.
+local function through_cmd(argv, redirects)
+  for _, a in ipairs(argv) do
+    assert(not a:find('"', 1, true), "annotate: a quote in a command run through cmd")
+  end
+  return 'cmd /d /s /c "' .. M.win_cmdline(argv) .. redirects .. '"'
+end
+
+-- Runs line hidden through the launcher, with run (rex.exec or
+-- rex.exec.start) and its opts. files go when the command exits.
+local function launch(line, files, run, opts)
+  local js = temp_dir() .. "\\rex-annotate-hidden.js"
+  local f = io.open(js, "rb")
+  local have = f and f:read("*a")
+  if f then f:close() end
+  if have ~= LAUNCHER then write_file(js, LAUNCHER) end
+  local cmd = scratch(".cmd")
+  write_file(cmd, line)
+  local argv = { (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\wscript.exe", "//B", "//Nologo", js, cmd }
+  for _, file in ipairs(files) do argv[#argv + 1] = file end
+  return run(argv, opts)
+end
+
+-- rex.exec, hidden: stdin, stdout and stderr go through files.
+function WIN.exec(argv, opts)
+  opts = opts or {}
+  local inp, out, err = scratch(".in"), scratch(".out"), scratch(".err")
+  local line = through_cmd(argv, ' <"' .. inp .. '" >"' .. out .. '" 2>"' .. err .. '"')
+  write_file(inp, opts.stdin or "")
+  local r, why = launch(line, { inp }, rex.exec, { timeout = opts.timeout })
+  local function take(path)
+    local f = io.open(path, "rb")
+    local text = f and f:read("*a") or ""
+    if f then f:close() end
+    os.remove(path)
+    return opts.text == false and text or (text:gsub("\r\n", "\n"))
+  end
+  local stdout, stderr = take(out), take(err)
+  if not r then return nil, why end
+  return { ok = r.code == 0, code = r.code, stdout = stdout, stderr = stderr, timed_out = r.timed_out }
+end
+
+-- rex.exec.start, hidden. stdin goes through a file, deleted when the
+-- command exits.
+function WIN.start(argv, opts)
+  opts = opts or {}
+  if opts.stdin == nil then
+    return launch(M.win_cmdline(argv), {}, rex.exec.start, { detach = opts.detach })
+  end
+  local inp = scratch(".in")
+  local line = through_cmd(argv, ' <"' .. inp .. '"')
+  write_file(inp, opts.stdin)
+  return launch(line, { inp }, rex.exec.start, { detach = opts.detach })
+end
+
 -- cmd's mkdir makes the parents too, and fails harmlessly when dir exists.
--- It reads a forward slash as a switch.
-function WIN.make_dir(dir) P.exec({ "cmd", "/d", "/c", "mkdir", (dir:gsub("/", "\\")) }) end
+-- It reads a forward slash as a switch. Once per folder: each run is a
+-- process, and every save asks.
+local made = {}
+function WIN.make_dir(dir)
+  if made[dir] then return end
+  WIN.exec({ "mkdir", (dir:gsub("/", "\\")) })
+  made[dir] = true
+end
 
 -- PowerShell's pipes default to the OEM code page; set both ends to UTF-8.
 local PS_UTF8 = "$u = New-Object System.Text.UTF8Encoding $false; "
@@ -153,23 +266,37 @@ function WIN.temp_file(path)
 end
 
 -- rex on PATH, then the Windows app's copy, then the server package's.
+-- The app's rex.exe is the app itself; rex.com beside it is the command.
 function WIN.rex_candidates(getenv, override)
   local out = { override or "rex" }
-  if getenv("LOCALAPPDATA") then out[#out + 1] = getenv("LOCALAPPDATA") .. "\\Superlogical\\Rex\\rex.exe" end
+  if getenv("LOCALAPPDATA") then out[#out + 1] = getenv("LOCALAPPDATA") .. "\\Superlogical\\Rex\\rex.com" end
   if getenv("ProgramFiles") then out[#out + 1] = getenv("ProgramFiles") .. "\\Rex Server\\rex.exe" end
   return out
 end
 
--- where.exe for a bare name; a path is there when it opens.
-function WIN.has_program(bin)
-  if bin:find("[/\\]") then
-    local f = io.open(bin, "rb")
+-- Where bin is, found without running anything: a path that opens, or a
+-- bare name looked up on PATH with PATHEXT's extensions, as cmd does.
+function WIN.which(bin)
+  local function opens(path)
+    local f = io.open(path, "rb")
     if f then f:close() end
     return f ~= nil
   end
-  local found = P.exec({ "where.exe", "/q", bin })
-  return found and found.ok or false
+  if bin:find("[/\\]") then return opens(bin) and bin or nil end
+  local exts = {}
+  if bin:find(".", 1, true) then exts[1] = "" end
+  for ext in (os.getenv("PATHEXT") or ".COM;.EXE;.BAT;.CMD"):gmatch("[^;]+") do exts[#exts + 1] = ext:lower() end
+  for dir in (os.getenv("PATH") or ""):gmatch("[^;]+") do
+    dir = dir:gsub('"', "")
+    local sep = dir:find("[/\\]$") and "" or "\\"
+    for _, ext in ipairs(exts) do
+      if opens(dir .. sep .. bin .. ext) then return dir .. sep .. bin .. ext end
+    end
+  end
 end
+
+-- Running `rex version` to check would cost a process per key press.
+function WIN.find_rex(bin) return WIN.which(bin) end
 
 M.platforms = { unix = P, windows = WIN }
 M.windows = os.getenv("OS") == "Windows_NT"
@@ -393,9 +520,8 @@ end)
 -- The first rex binary that runs.
 function M.rex_bin(override)
   for _, bin in ipairs(P.rex_candidates(os.getenv, override)) do
-    local ran, r = false, nil
-    if P.has_program(bin) then ran, r = pcall(P.exec, { bin, "version" }) end
-    if ran and r and r.ok then return bin end
+    local found = P.find_rex(bin)
+    if found then return found end
   end
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
